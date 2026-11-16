@@ -229,7 +229,7 @@ func TestEnsureServerAddressAndPort(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -275,7 +275,7 @@ func TestEnsureServerAddressAndPort(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -519,7 +519,7 @@ func TestDiscoverServerAddressAndPort(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -558,7 +558,7 @@ func TestDiscoverServerAddressAndPort(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -597,7 +597,7 @@ func TestDiscoverServerAddressAndPort(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -620,7 +620,7 @@ func TestDiscoverServerAddressAndPort(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -654,7 +654,7 @@ func TestDiscoverServerAddressAndPort(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -1378,7 +1378,7 @@ func TestDiscoverServerAddressAndPort_NodePortFallback(t *testing.T) {
 	gitOpsCluster := &gitopsclusterV1beta1.GitOpsCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-gitops",
-			Namespace: "test-namespace",
+			Namespace: utils.GitOpsNamespace,
 		},
 		Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 			ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -1455,7 +1455,7 @@ func TestDiscoverServerAddressAndPort_RoutePreference(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -1511,7 +1511,7 @@ func TestDiscoverServerAddressAndPort_RoutePreference(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-namespace",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{

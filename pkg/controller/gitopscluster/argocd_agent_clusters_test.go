@@ -68,7 +68,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -138,7 +138,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -190,7 +190,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -242,7 +242,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -319,7 +319,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -367,7 +367,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -400,7 +400,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -428,7 +428,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -465,7 +465,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -534,7 +534,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -601,7 +601,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -661,7 +661,7 @@ func TestCreateArgoCDAgentClusters(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{

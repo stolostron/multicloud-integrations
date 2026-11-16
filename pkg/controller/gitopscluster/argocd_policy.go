@@ -23,7 +23,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/klog"
 	gitopsclusterV1beta1 "open-cluster-management.io/multicloud-integrations/pkg/apis/apps/v1beta1"
-	"open-cluster-management.io/multicloud-integrations/pkg/utils"
 )
 
 // ErrPolicyFrameworkNotAvailable is returned when the governance-policy-framework is not installed.
@@ -198,21 +197,23 @@ func generateArgoCDPolicyYaml(gitOpsCluster gitopsclusterV1beta1.GitOpsCluster) 
 		argoCDAgentEnabled = *gitOpsCluster.Spec.GitOpsAddon.ArgoCDAgent.Enabled
 	}
 
-	// Use a ConfigurationPolicy template to deploy the ArgoCD CR to the standard
-	// "openshift-gitops" namespace on the MANAGED cluster. This is deliberately NOT
-	// GetEffectiveArgoNamespace(&gitOpsCluster) -- that returns the HUB's own ArgoCD namespace
-	// (spec.argoServer.argoNamespace, or else the GitOpsCluster CR's own namespace), which can be
-	// any arbitrary namespace the user chose on the hub (e.g. "argocd-principal") and has no
-	// reason to exist on the spoke. Using it here made the Policy enforce a nonexistent
-	// destination namespace on the managed cluster, going permanently NonCompliant. The addon
-	// agent's own install path (gitopsaddon) defaults to the same fixed utils.GitOpsNamespace
-	// absent an ARGOCD_NAMESPACE override, so this keeps the Policy-enforced ArgoCD CR consistent
-	// with where the addon itself expects to find/manage it.
+	// Use a ConfigurationPolicy template to deploy the ArgoCD CR to
+	// GetEffectiveArgoNamespace(&gitOpsCluster) on the MANAGED cluster -- the SAME effective
+	// namespace (spec.argoServer.argoNamespace, or else the GitOpsCluster CR's own namespace)
+	// used for every hub-side ArgoCD/agent operation. Custom-namespace support requires the
+	// hub and spoke to use an IDENTICAL namespace name (e.g. both "argocd-principal") --
+	// mismatched hub/spoke namespaces remain explicitly out of scope/unsupported, so it is now
+	// always safe to assume this namespace exists (or will be created) on the spoke too. The
+	// addon agent's own install path (gitopsaddon) reads the matching ARGOCD_NAMESPACE
+	// AddOnDeploymentConfig variable (see CreateAddOnDeploymentConfig in addon_management.go),
+	// which is fed from this exact same GetEffectiveArgoNamespace value, so the Policy-enforced
+	// ArgoCD CR namespace always stays consistent with where the addon itself installs/manages
+	// ArgoCD.
 	// This Policy's Placement must never select local-cluster: local-cluster already has its
 	// own ArgoCD instance (the one hosting the argocd-agent principal) and reconciles hub-
 	// targeted Applications directly via that instance's application controller (hybrid mode) -
 	// it is not an addon-install target (see IsLocalCluster call sites).
-	namespaceTemplate := fmt.Sprintf("'%s'", utils.GitOpsNamespace)
+	namespaceTemplate := fmt.Sprintf("'%s'", GetEffectiveArgoNamespace(&gitOpsCluster))
 
 	yamlString := fmt.Sprintf(`
 apiVersion: policy.open-cluster-management.io/v1

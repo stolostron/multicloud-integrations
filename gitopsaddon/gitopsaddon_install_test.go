@@ -1027,6 +1027,129 @@ func TestCreateOrUpdateOLMSubscriptionUpdatesOwnedExisting(t *testing.T) {
 	g.Expect(spec2["installPlanApproval"]).To(gomega.Equal("Manual"))
 }
 
+// envValue returns the "value" for the env entry named key in a config.env slice, or "" if absent.
+func envValue(env []interface{}, key string) string {
+	for _, e := range env {
+		if em, ok := e.(map[string]interface{}); ok {
+			if em["name"] == key {
+				v, _ := em["value"].(string)
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func TestDefaultOLMSubscriptionEnv(t *testing.T) {
+	g := gomega.NewWithT(t)
+
+	env := defaultOLMSubscriptionEnv()
+	g.Expect(envValue(env, "DISABLE_DEFAULT_ARGOCD_INSTANCE")).To(gomega.Equal("true"))
+	g.Expect(envValue(env, "ARGOCD_CLUSTER_CONFIG_NAMESPACES")).To(gomega.Equal("*"))
+}
+
+func TestPreserveOLMSubscriptionEnv(t *testing.T) {
+	g := gomega.NewWithT(t)
+
+	newSub := func(env []interface{}) *unstructured.Unstructured {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{}}
+		if env != nil {
+			g.Expect(unstructured.SetNestedSlice(obj.Object, env, "spec", "config", "env")).To(gomega.Succeed())
+		}
+		return obj
+	}
+
+	t.Run("no existing env falls back to default", func(t *testing.T) {
+		result := preserveOLMSubscriptionEnv(newSub(nil))
+		g.Expect(envValue(result, "ARGOCD_CLUSTER_CONFIG_NAMESPACES")).To(gomega.Equal("*"))
+	})
+
+	t.Run("existing ARGOCD_CLUSTER_CONFIG_NAMESPACES is preserved untouched", func(t *testing.T) {
+		existingEnv := []interface{}{
+			map[string]interface{}{"name": "DISABLE_DEFAULT_ARGOCD_INSTANCE", "value": "true"},
+			map[string]interface{}{"name": "ARGOCD_CLUSTER_CONFIG_NAMESPACES", "value": "my-gitops"},
+		}
+		result := preserveOLMSubscriptionEnv(newSub(existingEnv))
+		g.Expect(envValue(result, "ARGOCD_CLUSTER_CONFIG_NAMESPACES")).To(gomega.Equal("my-gitops"))
+		g.Expect(result).To(gomega.HaveLen(2))
+	})
+
+	t.Run("missing ARGOCD_CLUSTER_CONFIG_NAMESPACES is appended without disturbing other entries", func(t *testing.T) {
+		existingEnv := []interface{}{
+			map[string]interface{}{"name": "DISABLE_DEFAULT_ARGOCD_INSTANCE", "value": "true"},
+			map[string]interface{}{"name": "SOME_OTHER_VAR", "value": "keep-me"},
+		}
+		result := preserveOLMSubscriptionEnv(newSub(existingEnv))
+		g.Expect(envValue(result, "DISABLE_DEFAULT_ARGOCD_INSTANCE")).To(gomega.Equal("true"))
+		g.Expect(envValue(result, "SOME_OTHER_VAR")).To(gomega.Equal("keep-me"))
+		g.Expect(envValue(result, "ARGOCD_CLUSTER_CONFIG_NAMESPACES")).To(gomega.Equal("*"))
+		g.Expect(result).To(gomega.HaveLen(3))
+	})
+}
+
+func TestCreateOrUpdateOLMSubscriptionDefaultsClusterConfigNamespaces(t *testing.T) {
+	g := gomega.NewWithT(t)
+
+	reconciler := &GitopsAddonReconciler{
+		Client: getTestEnv().Client,
+		Config: getTestEnv().Config,
+	}
+
+	t.Setenv("OLM_SUBSCRIPTION_NAME", "cluster-config-ns-test")
+	unsetEnvForTest(t, "OLM_SUBSCRIPTION_NAMESPACE")
+	unsetEnvForTest(t, "OLM_SUBSCRIPTION_CHANNEL")
+	unsetEnvForTest(t, "OLM_SUBSCRIPTION_SOURCE")
+	unsetEnvForTest(t, "OLM_SUBSCRIPTION_SOURCE_NAMESPACE")
+	unsetEnvForTest(t, "OLM_SUBSCRIPTION_INSTALL_PLAN_APPROVAL")
+
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "openshift-gitops-operator"},
+	}
+	err := reconciler.Create(context.TODO(), ns)
+	if err != nil && !errors.IsAlreadyExists(err) {
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+	}
+
+	// A brand-new subscription defaults ARGOCD_CLUSTER_CONFIG_NAMESPACES to "*".
+	err = reconciler.createOrUpdateOLMSubscription(context.Background())
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+
+	sub := &unstructured.Unstructured{}
+	sub.SetAPIVersion("operators.coreos.com/v1alpha1")
+	sub.SetKind("Subscription")
+	nsName := types.NamespacedName{Name: "cluster-config-ns-test", Namespace: "openshift-gitops-operator"}
+	g.Expect(reconciler.Get(context.Background(), nsName, sub)).To(gomega.Succeed())
+	t.Cleanup(func() { _ = reconciler.Delete(context.TODO(), sub) })
+
+	env, _, _ := unstructured.NestedSlice(sub.Object, "spec", "config", "env")
+	g.Expect(envValue(env, "ARGOCD_CLUSTER_CONFIG_NAMESPACES")).To(gomega.Equal("*"))
+
+	// A customer narrows it by hand after install, to isolate multiple ArgoCD instances
+	// on the same cluster.
+	g.Expect(unstructured.SetNestedSlice(sub.Object, []interface{}{
+		map[string]interface{}{"name": "DISABLE_DEFAULT_ARGOCD_INSTANCE", "value": "true"},
+		map[string]interface{}{"name": "ARGOCD_CLUSTER_CONFIG_NAMESPACES", "value": "my-gitops"},
+	}, "spec", "config", "env")).To(gomega.Succeed())
+	g.Expect(reconciler.Update(context.Background(), sub)).To(gomega.Succeed())
+
+	// Triggering a real spec change (e.g. a channel bump) must not reset the customer's
+	// manual narrowing back to "*".
+	t.Setenv("OLM_SUBSCRIPTION_CHANNEL", "stable")
+	err = reconciler.createOrUpdateOLMSubscription(context.Background())
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+
+	sub2 := &unstructured.Unstructured{}
+	sub2.SetAPIVersion("operators.coreos.com/v1alpha1")
+	sub2.SetKind("Subscription")
+	g.Expect(reconciler.Get(context.Background(), nsName, sub2)).To(gomega.Succeed())
+
+	spec2, _, _ := unstructured.NestedMap(sub2.Object, "spec")
+	g.Expect(spec2["channel"]).To(gomega.Equal("stable"))
+
+	env2, _, _ := unstructured.NestedSlice(sub2.Object, "spec", "config", "env")
+	g.Expect(envValue(env2, "ARGOCD_CLUSTER_CONFIG_NAMESPACES")).To(gomega.Equal("my-gitops"))
+}
+
 func TestCreateOrUpdateOLMSubscriptionSkipsPreExisting(t *testing.T) {
 	g := gomega.NewWithT(t)
 
@@ -1354,6 +1477,9 @@ func TestOLMSubscriptionIdempotency(t *testing.T) {
 		"apps.open-cluster-management.io/gitopsaddon": "true",
 	}
 
+	// config.env already carries ARGOCD_CLUSTER_CONFIG_NAMESPACES so these subs represent an
+	// already-migrated subscription — otherwise createOrUpdateOLMSubscription would always see
+	// it as needing a one-time self-heal Update regardless of whether channel/source/etc changed.
 	makeGitopsaddonSub := func(channel, source, sourceNS, approval string) *unstructured.Unstructured {
 		return &unstructured.Unstructured{
 			Object: map[string]interface{}{
@@ -1369,6 +1495,9 @@ func TestOLMSubscriptionIdempotency(t *testing.T) {
 					"source":              source,
 					"sourceNamespace":     sourceNS,
 					"installPlanApproval": approval,
+					"config": map[string]interface{}{
+						"env": defaultOLMSubscriptionEnv(),
+					},
 				},
 			},
 		}
@@ -1470,6 +1599,66 @@ func TestOLMSubscriptionIdempotency(t *testing.T) {
 			"resourceVersion must change after spec update")
 		updatedChannel, _, _ := unstructured.NestedString(got.Object, "spec", "channel")
 		g.Expect(updatedChannel).To(gomega.Equal("latest"))
+	})
+
+	t.Run("createOrUpdateOLMSubscription_self_heals_missing_cluster_config_namespaces", func(t *testing.T) {
+		g := gomega.NewWithT(t)
+		// Pre-existing subscription from before ARGOCD_CLUSTER_CONFIG_NAMESPACES became a
+		// default — only DISABLE_DEFAULT_ARGOCD_INSTANCE is set, and none of the four
+		// "visible" spec fields differ from what createOrUpdateOLMSubscription wants.
+		sub := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "operators.coreos.com/v1alpha1",
+				"kind":       "Subscription",
+				"metadata": map[string]interface{}{
+					"name":      "openshift-gitops-operator",
+					"namespace": "openshift-gitops-operator",
+					"labels":    gitopsaddonLabel,
+				},
+				"spec": map[string]interface{}{
+					"channel":             "latest",
+					"source":              "redhat-operators",
+					"sourceNamespace":     "openshift-marketplace",
+					"installPlanApproval": "Automatic",
+					"config": map[string]interface{}{
+						"env": []interface{}{
+							map[string]interface{}{"name": "DISABLE_DEFAULT_ARGOCD_INSTANCE", "value": "true"},
+						},
+					},
+				},
+			},
+		}
+		r := makeReconciler(sub)
+		rv0 := sub.GetResourceVersion()
+		err := r.createOrUpdateOLMSubscription(context.TODO())
+		g.Expect(err).ToNot(gomega.HaveOccurred())
+
+		got := &unstructured.Unstructured{}
+		got.SetAPIVersion("operators.coreos.com/v1alpha1")
+		got.SetKind("Subscription")
+		g.Expect(r.Get(context.TODO(), types.NamespacedName{
+			Name:      "openshift-gitops-operator",
+			Namespace: "openshift-gitops-operator",
+		}, got)).To(gomega.Succeed())
+		g.Expect(got.GetResourceVersion()).ToNot(gomega.Equal(rv0),
+			"resourceVersion must change to self-heal the missing env var")
+
+		env, _, _ := unstructured.NestedSlice(got.Object, "spec", "config", "env")
+		g.Expect(envValue(env, "ARGOCD_CLUSTER_CONFIG_NAMESPACES")).To(gomega.Equal("*"))
+		g.Expect(envValue(env, "DISABLE_DEFAULT_ARGOCD_INSTANCE")).To(gomega.Equal("true"))
+
+		// A second reconcile with the var now present must be a true no-op.
+		rv1 := got.GetResourceVersion()
+		g.Expect(r.createOrUpdateOLMSubscription(context.TODO())).To(gomega.Succeed())
+		got2 := &unstructured.Unstructured{}
+		got2.SetAPIVersion("operators.coreos.com/v1alpha1")
+		got2.SetKind("Subscription")
+		g.Expect(r.Get(context.TODO(), types.NamespacedName{
+			Name:      "openshift-gitops-operator",
+			Namespace: "openshift-gitops-operator",
+		}, got2)).To(gomega.Succeed())
+		g.Expect(got2.GetResourceVersion()).To(gomega.Equal(rv1),
+			"second reconcile must not re-update once the env var is present")
 	})
 }
 

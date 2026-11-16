@@ -522,12 +522,16 @@ func TestReconcilePullModel(t *testing.T) {
 
 	Add(mgr, 10, "../../../hack/test") // 10 second interval
 
-	mgrStopped := StartTestManager(ctx, mgr, g)
 
-	defer func() {
-		cancel()
-		mgrStopped.Wait()
-	}()
+       // NOTE: All fixtures (AppSets, AppSetReports, ManifestWorks, and the on-disk
+       // resource-list YAML files) must be created BEFORE the manager is started.
+       // The controller's houseKeeping loop runs an aggregation+cleanup pass
+       // immediately when it starts (it does not wait for the first 10s tick), and
+       // the cleanup pass deletes any resource-list YAML file in ResourceDir that
+       // doesn't have a matching ApplicationSet yet. Starting the manager before
+       // these fixtures exist races that first pass against the Create calls below
+       // and can delete e.g. hack/test/openshift-gitops_appset-1.yaml before it's
+       // ever read, making the test flaky.
 
 	// Create appset reports
 	g.Expect(c.Create(ctx, sampleMulticlusterApplicationSetReport1.DeepCopy())).NotTo(HaveOccurred())
@@ -560,6 +564,16 @@ func TestReconcilePullModel(t *testing.T) {
 	defer os.Remove("../../../hack/test/openshift-gitops_long-resource-name-truncate-the-name-over-46-chars.yaml")
 
 	defer f.Close()
+
+       // Now that all fixtures are in place, start the manager. This avoids racing
+       // the controller's immediate startup houseKeeping pass against the fixture
+       // Create calls above (see note near the top of this test).
+       mgrStopped := StartTestManager(ctx, mgr, g)
+
+       defer func() {
+               cancel()
+               mgrStopped.Wait()
+       }()
 
 	time.Sleep(4 * time.Second)
 

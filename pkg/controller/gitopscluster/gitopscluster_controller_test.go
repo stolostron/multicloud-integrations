@@ -46,7 +46,7 @@ func TestGetEffectiveArgoNamespace(t *testing.T) {
 		expected      string
 	}{
 		{
-			name: "uses argoNamespace when set",
+			name: "ignores argoNamespace, uses CR's own namespace",
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test",
@@ -58,10 +58,10 @@ func TestGetEffectiveArgoNamespace(t *testing.T) {
 					},
 				},
 			},
-			expected: "custom-argo-ns",
+			expected: "openshift-gitops",
 		},
 		{
-			name: "falls back to CR namespace when argoNamespace empty",
+			name: "works when argoNamespace is empty",
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test",
@@ -76,7 +76,7 @@ func TestGetEffectiveArgoNamespace(t *testing.T) {
 			expected: "openshift-gitops",
 		},
 		{
-			name: "works with CR in different namespace than ArgoCD",
+			name: "uses the CR's own namespace even when it differs from argoNamespace",
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test",
@@ -88,7 +88,56 @@ func TestGetEffectiveArgoNamespace(t *testing.T) {
 					},
 				},
 			},
-			expected: "agent-gitops",
+			expected: "open-cluster-management",
+		},
+		{
+			name: "stamped legacy=true honors argoNamespace even when it differs from the CR's own namespace",
+			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test",
+					Namespace: "tenant-a",
+					Annotations: map[string]string{
+						legacyArgoNamespaceAnnotation: "true",
+					},
+				},
+				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
+					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
+						ArgoNamespace: "openshift-gitops",
+					},
+				},
+			},
+			expected: "openshift-gitops",
+		},
+		{
+			name: "stamped legacy=true with empty argoNamespace still falls back to the CR's own namespace",
+			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test",
+					Namespace: "tenant-a",
+					Annotations: map[string]string{
+						legacyArgoNamespaceAnnotation: "true",
+					},
+				},
+			},
+			expected: "tenant-a",
+		},
+		{
+			name: "stamped legacy=false ignores argoNamespace just like an unstamped CR",
+			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test",
+					Namespace: "tenant-a",
+					Annotations: map[string]string{
+						legacyArgoNamespaceAnnotation: "false",
+					},
+				},
+				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
+					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
+						ArgoNamespace: "openshift-gitops",
+					},
+				},
+			},
+			expected: "tenant-a",
 		},
 	}
 
@@ -96,56 +145,6 @@ func TestGetEffectiveArgoNamespace(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := GetEffectiveArgoNamespace(tt.gitOpsCluster)
 			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-func TestVerifyArgoNamespaceAuthorized(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, v1.AddToScheme(scheme))
-
-	allowedNS := &v1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "openshift-gitops",
-			Labels: map[string]string{LabelKeyAllowedArgoNamespace: "true"},
-		},
-	}
-	tenantNS := &v1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "tenant-a"},
-	}
-
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(allowedNS, tenantNS).Build()
-	r := &ReconcileGitOpsCluster{Client: fakeClient, scheme: scheme}
-
-	gc := func(crNS, argoNS string) *gitopsclusterV1beta1.GitOpsCluster {
-		return &gitopsclusterV1beta1.GitOpsCluster{
-			ObjectMeta: metav1.ObjectMeta{Name: "gc", Namespace: crNS},
-			Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
-				ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{ArgoNamespace: argoNS},
-			},
-		}
-	}
-
-	tests := []struct {
-		name    string
-		crNS    string
-		argoNS  string
-		wantErr bool
-	}{
-		{name: "same namespace always allowed", crNS: "tenant-a", argoNS: "tenant-a", wantErr: false},
-		{name: "cross-namespace to admin-labelled ns allowed", crNS: "tenant-a", argoNS: "openshift-gitops", wantErr: false},
-		{name: "cross-namespace to unlabelled tenant ns rejected", crNS: "openshift-gitops", argoNS: "tenant-a", wantErr: true},
-		{name: "cross-namespace to non-existent ns rejected", crNS: "tenant-a", argoNS: "no-such-ns", wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := r.verifyArgoNamespaceAuthorized(gc(tt.crNS, tt.argoNS), tt.argoNS)
-			if tt.wantErr {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
 		})
 	}
 }
@@ -1274,8 +1273,7 @@ func TestReconcileGitOpsClusterAgentMode(t *testing.T) {
 				},
 				&v1.Namespace{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:   "argocd",
-						Labels: map[string]string{LabelKeyAllowedArgoNamespace: "true"},
+						Name: "argocd",
 					},
 				},
 				createTestArgoCDRedisSecret("argocd"),
@@ -1307,7 +1305,7 @@ func TestReconcileGitOpsClusterAgentMode(t *testing.T) {
 			gitOpsCluster: gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: "argocd",
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -1334,13 +1332,13 @@ func TestReconcileGitOpsClusterAgentMode(t *testing.T) {
 				&clusterv1beta1.Placement{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "test-placement",
-						Namespace: "test-ns",
+						Namespace: "argocd",
 					},
 				},
 				&clusterv1beta1.PlacementDecision{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      "test-placement-decision",
-						Namespace: "test-ns",
+						Namespace: "argocd",
 						Labels: map[string]string{
 							"cluster.open-cluster-management.io/placement": "test-placement",
 						},
@@ -1372,8 +1370,7 @@ func TestReconcileGitOpsClusterAgentMode(t *testing.T) {
 			},
 			&v1.Namespace{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:   "argocd",
-					Labels: map[string]string{LabelKeyAllowedArgoNamespace: "true"},
+					Name: "argocd",
 				},
 			},
 			createTestArgoCDServerService("argocd"),
@@ -1486,7 +1483,7 @@ func TestReconcileGitOpsCluster_RejectsLocalClusterInPlacement(t *testing.T) {
 	gitOpsCluster := gitopsclusterV1beta1.GitOpsCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-gitops",
-			Namespace: "test-ns",
+			Namespace: "argocd",
 		},
 		Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 			ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -1523,13 +1520,13 @@ func TestReconcileGitOpsCluster_RejectsLocalClusterInPlacement(t *testing.T) {
 		&clusterv1beta1.Placement{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-placement",
-				Namespace: "test-ns",
+				Namespace: "argocd",
 			},
 		},
 		&clusterv1beta1.PlacementDecision{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-placement-decision",
-				Namespace: "test-ns",
+				Namespace: "argocd",
 				Labels: map[string]string{
 					"cluster.open-cluster-management.io/placement": "test-placement",
 				},
@@ -1541,14 +1538,9 @@ func TestReconcileGitOpsCluster_RejectsLocalClusterInPlacement(t *testing.T) {
 				},
 			},
 		},
-		// GitOpsCluster lives in "test-ns" while argoNamespace is "argocd" - a cross-namespace
-		// configuration. verifyArgoNamespaceAuthorized requires the target namespace to exist and
-		// carry LabelKeyAllowedArgoNamespace=true, or reconcile is rejected before ever reaching the
-		// local-cluster-in-Placement check this test targets.
 		&v1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:   "argocd",
-				Labels: map[string]string{LabelKeyAllowedArgoNamespace: "true"},
+				Name: "argocd",
 			},
 		},
 		createTestArgoCDRedisSecret("argocd"),
@@ -1590,6 +1582,227 @@ func TestReconcileGitOpsCluster_RejectsLocalClusterInPlacement(t *testing.T) {
 		"Reason should be InvalidConfiguration, identifying this as a rejected Placement rather than a transient/infra failure")
 	assert.Contains(t, condition.Message, "local-cluster",
 		"condition message should name local-cluster so it's actionable directly from `kubectl get gitopscluster`")
+}
+
+// TestEnsureLegacyArgoNamespaceStamp verifies the one-time stamping behavior that
+// GetEffectiveArgoNamespace's legacy/new classification depends on: a CR with pre-existing
+// status.conditions (reconciled before by some earlier controller version) gets stamped "true";
+// a CR with no conditions yet (never reconciled before) gets stamped "false"; and a CR that
+// already carries the annotation is never re-evaluated, regardless of its current conditions.
+func TestEnsureLegacyArgoNamespaceStamp(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = gitopsclusterV1beta1.AddToScheme(scheme)
+
+	tests := []struct {
+		name          string
+		gitOpsCluster *gitopsclusterV1beta1.GitOpsCluster
+		expected      string
+	}{
+		{
+			name: "pre-existing conditions get stamped legacy=true",
+			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "tenant-a"},
+				Status: gitopsclusterV1beta1.GitOpsClusterStatus{
+					Conditions: []metav1.Condition{
+						{Type: gitopsclusterV1beta1.GitOpsClusterReady, Status: metav1.ConditionTrue,
+							Reason: gitopsclusterV1beta1.ReasonSuccess, LastTransitionTime: metav1.Now()},
+					},
+				},
+			},
+			expected: "true",
+		},
+		{
+			name: "no conditions yet gets stamped legacy=false",
+			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "tenant-a"},
+			},
+			expected: "false",
+		},
+		{
+			name: "already stamped true is never re-evaluated even though conditions are now empty",
+			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test", Namespace: "tenant-a",
+					Annotations: map[string]string{legacyArgoNamespaceAnnotation: "true"},
+				},
+			},
+			expected: "true",
+		},
+		{
+			name: "already stamped false is never re-evaluated even though conditions are now present",
+			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test", Namespace: "tenant-a",
+					Annotations: map[string]string{legacyArgoNamespaceAnnotation: "false"},
+				},
+				Status: gitopsclusterV1beta1.GitOpsClusterStatus{
+					Conditions: []metav1.Condition{
+						{Type: gitopsclusterV1beta1.GitOpsClusterReady, Status: metav1.ConditionTrue,
+							Reason: gitopsclusterV1beta1.ReasonSuccess, LastTransitionTime: metav1.Now()},
+					},
+				},
+			},
+			expected: "false",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(tt.gitOpsCluster).
+				WithStatusSubresource(&gitopsclusterV1beta1.GitOpsCluster{}).
+				Build()
+
+			reconciler := &ReconcileGitOpsCluster{Client: fakeClient}
+
+			require.NoError(t, reconciler.ensureLegacyArgoNamespaceStamp(context.TODO(), tt.gitOpsCluster))
+			assert.Equal(t, tt.expected, tt.gitOpsCluster.Annotations[legacyArgoNamespaceAnnotation])
+
+			// Persisted, not just set in-memory on the local copy.
+			persisted := &gitopsclusterV1beta1.GitOpsCluster{}
+			require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+				Name: tt.gitOpsCluster.Name, Namespace: tt.gitOpsCluster.Namespace,
+			}, persisted))
+			assert.Equal(t, tt.expected, persisted.Annotations[legacyArgoNamespaceAnnotation])
+		})
+	}
+}
+
+// TestReconcileGitOpsCluster_NewCRIgnoresArgoNamespace verifies that a brand-new GitOpsCluster
+// (no status.conditions yet) with a mismatched spec.argoServer.argoNamespace is neither rejected
+// nor silently misdirected: it gets stamped legacy=false on its very first reconcile, and
+// GetEffectiveArgoNamespace resolves to the CR's own namespace throughout -- confirmed here by
+// placing the real ArgoCD server Service only in the CR's own namespace (not in argoNamespace) and
+// asserting that namespace verification succeeds against it.
+func TestReconcileGitOpsCluster_NewCRIgnoresArgoNamespace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = gitopsclusterV1beta1.AddToScheme(scheme)
+
+	gitOpsCluster := &gitopsclusterV1beta1.GitOpsCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-gitops",
+			Namespace: "tenant-a",
+		},
+		Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
+			ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
+				// Reserved field, set to something different from the CR's own namespace -- must
+				// have no effect for a CR that has never been reconciled before.
+				ArgoNamespace: "openshift-gitops",
+			},
+			PlacementRef: &v1.ObjectReference{
+				Kind:       "Placement",
+				APIVersion: "cluster.open-cluster-management.io/v1beta1",
+				Name:       "test-placement",
+			},
+		},
+	}
+	require.Empty(t, gitOpsCluster.Status.Conditions, "precondition: this CR must start with no conditions")
+
+	// The real ArgoCD server lives only in the CR's own namespace -- if the mismatched
+	// argoNamespace were (incorrectly) honored, namespace verification would fail to find it.
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(gitOpsCluster, createTestArgoCDServerService("tenant-a")).
+		WithStatusSubresource(&gitopsclusterV1beta1.GitOpsCluster{}).
+		Build()
+
+	reconciler := &ReconcileGitOpsCluster{Client: fakeClient}
+
+	gitOpsClusterFromClient := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, gitOpsClusterFromClient))
+
+	_, err := reconciler.reconcileGitOpsCluster(context.TODO(), *gitOpsClusterFromClient, map[types.NamespacedName]string{})
+	// May still fail later (e.g. no PlacementDecision wired up) -- the point of this test is that
+	// it does NOT fail at namespace verification, and is never rejected for setting argoNamespace.
+	if err != nil {
+		assert.NotContains(t, err.Error(), "argoServer.argoNamespace",
+			"a new CR must never be rejected just for setting the reserved argoNamespace field")
+	}
+
+	updated := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, updated))
+
+	assert.Equal(t, "false", updated.Annotations[legacyArgoNamespaceAnnotation],
+		"a CR with no prior conditions must be stamped legacy=false")
+
+	condition := updated.GetCondition(gitopsclusterV1beta1.GitOpsClusterArgoServerVerified)
+	require.NotNil(t, condition)
+	assert.Equal(t, string(metav1.ConditionTrue), string(condition.Status),
+		"namespace verification must have succeeded against the CR's own namespace (tenant-a), where the ArgoCD server actually lives")
+}
+
+// TestReconcileGitOpsCluster_LegacyCRHonorsArgoNamespace verifies that a GitOpsCluster which
+// already had status.conditions set before this controller version ever reconciled it (simulating
+// one that was reconciled by a pre-upgrade version) gets stamped legacy=true and keeps honoring
+// spec.argoServer.argoNamespace exactly as before -- confirmed here by placing the real ArgoCD
+// server Service only in argoNamespace (not in the CR's own namespace) and asserting that
+// namespace verification succeeds against it.
+func TestReconcileGitOpsCluster_LegacyCRHonorsArgoNamespace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = gitopsclusterV1beta1.AddToScheme(scheme)
+
+	gitOpsCluster := &gitopsclusterV1beta1.GitOpsCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-gitops",
+			Namespace: "tenant-a",
+		},
+		Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
+			ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
+				ArgoNamespace: "openshift-gitops",
+			},
+			PlacementRef: &v1.ObjectReference{
+				Kind:       "Placement",
+				APIVersion: "cluster.open-cluster-management.io/v1beta1",
+				Name:       "test-placement",
+			},
+		},
+		Status: gitopsclusterV1beta1.GitOpsClusterStatus{
+			// Simulates a CR that was already successfully reconciled by a pre-upgrade controller
+			// version that honored argoServer.argoNamespace.
+			Conditions: []metav1.Condition{
+				{Type: gitopsclusterV1beta1.GitOpsClusterReady, Status: metav1.ConditionTrue,
+					Reason: gitopsclusterV1beta1.ReasonSuccess, Message: "pre-upgrade success",
+					LastTransitionTime: metav1.Now()},
+			},
+		},
+	}
+
+	// The real (legacy) ArgoCD server lives only in argoNamespace -- if it were (incorrectly)
+	// ignored in favor of the CR's own namespace, namespace verification would fail to find it.
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(gitOpsCluster, createTestArgoCDServerService("openshift-gitops")).
+		WithStatusSubresource(&gitopsclusterV1beta1.GitOpsCluster{}).
+		Build()
+
+	reconciler := &ReconcileGitOpsCluster{Client: fakeClient}
+
+	gitOpsClusterFromClient := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, gitOpsClusterFromClient))
+
+	_, _ = reconciler.reconcileGitOpsCluster(context.TODO(), *gitOpsClusterFromClient, map[types.NamespacedName]string{})
+
+	updated := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, updated))
+
+	assert.Equal(t, "true", updated.Annotations[legacyArgoNamespaceAnnotation],
+		"a CR with pre-existing conditions must be stamped legacy=true")
+
+	condition := updated.GetCondition(gitopsclusterV1beta1.GitOpsClusterArgoServerVerified)
+	require.NotNil(t, condition)
+	assert.Equal(t, string(metav1.ConditionTrue), string(condition.Status),
+		"namespace verification must have succeeded against the legacy argoNamespace (openshift-gitops), where the ArgoCD server actually lives")
 }
 
 // Helper functions for controller tests

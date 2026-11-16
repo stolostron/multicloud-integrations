@@ -72,7 +72,7 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -122,8 +122,9 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 		{
 			// local-cluster is never passed to CreateAddOnDeploymentConfig in production (the
 			// reconcile loop skips it via IsLocalCluster), but this asserts the function itself
-			// no longer special-cases it if it were ever called directly - always the standard
-			// GitOps namespace, matching every other cluster.
+			// does not special-case it by cluster name if it were ever called directly -
+			// ARGOCD_NAMESPACE always comes from GetEffectiveArgoNamespace(gitOpsCluster), here
+			// explicitly set to the standard namespace, matching every other cluster.
 			name: "local-cluster by name still gets standard ARGOCD_NAMESPACE (no special-casing)",
 			managedCluster: &spokeclusterv1.ManagedCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "local-cluster"},
@@ -131,7 +132,7 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -155,10 +156,12 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 					varMap[variable.Name] = variable.Value
 				}
 
-				assert.Equal(t, utils.GitOpsNamespace, varMap["ARGOCD_NAMESPACE"], "ARGOCD_NAMESPACE should always be the standard GitOps namespace")
+				assert.Equal(t, utils.GitOpsNamespace, varMap["ARGOCD_NAMESPACE"], "ARGOCD_NAMESPACE should match the GitOpsCluster's effective ArgoCD namespace")
 			},
 		},
 		{
+			// Same rationale as the local-cluster-by-name case above: no special-casing by
+			// label, ARGOCD_NAMESPACE always comes from GetEffectiveArgoNamespace(gitOpsCluster).
 			name: "cluster with local-cluster label still gets standard ARGOCD_NAMESPACE (no special-casing)",
 			managedCluster: &spokeclusterv1.ManagedCluster{
 				ObjectMeta: metav1.ObjectMeta{
@@ -169,7 +172,7 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-gitops",
-					Namespace: "test-ns",
+					Namespace: utils.GitOpsNamespace,
 				},
 				Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
 					ArgoServer: gitopsclusterV1beta1.ArgoServerSpec{
@@ -193,16 +196,18 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 					varMap[variable.Name] = variable.Value
 				}
 
-				assert.Equal(t, utils.GitOpsNamespace, varMap["ARGOCD_NAMESPACE"], "ARGOCD_NAMESPACE should always be the standard GitOps namespace")
+				assert.Equal(t, utils.GitOpsNamespace, varMap["ARGOCD_NAMESPACE"], "ARGOCD_NAMESPACE should match the GitOpsCluster's effective ArgoCD namespace")
 			},
 		},
 		{
-			// Reproduces the bug: a GitOpsCluster whose own hub-side ArgoCD namespace is a
-			// custom, non-standard value (e.g. "argocd-principal") must NOT propagate that value
+			// Custom-namespace support: a GitOpsCluster whose own effective ArgoCD namespace is
+			// a custom, non-standard value (e.g. "argocd-principal") MUST propagate that value
 			// into ARGOCD_NAMESPACE - the addon agent on the spoke reads this env var to decide
-			// where to install ArgoCD, and the spoke has no reason to have a namespace named
-			// after the hub's own custom choice.
-			name: "GitOpsCluster with custom hub ArgoCD namespace still gets standard ARGOCD_NAMESPACE",
+			// where to install ArgoCD. Custom-namespace support requires the hub and every spoke
+			// to use an IDENTICAL namespace name (mismatched hub/spoke namespaces are explicitly
+			// out of scope/unsupported), so propagating the hub's effective namespace here is
+			// exactly what makes hub and spoke agree.
+			name: "GitOpsCluster with custom hub ArgoCD namespace propagates that namespace to the spoke",
 			managedCluster: &spokeclusterv1.ManagedCluster{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
 			},
@@ -233,8 +238,8 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 					varMap[variable.Name] = variable.Value
 				}
 
-				assert.Equal(t, utils.GitOpsNamespace, varMap["ARGOCD_NAMESPACE"],
-					"ARGOCD_NAMESPACE must stay the standard GitOps namespace even when the hub's own GitOpsCluster lives in a custom namespace")
+				assert.Equal(t, "argocd-principal", varMap["ARGOCD_NAMESPACE"],
+					"ARGOCD_NAMESPACE must match the hub's own custom ArgoCD namespace so hub and spoke agree on where ArgoCD lives")
 			},
 		},
 		{

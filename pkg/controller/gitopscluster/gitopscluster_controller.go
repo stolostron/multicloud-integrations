@@ -61,42 +61,63 @@ type ReconcileGitOpsCluster struct {
 	apiReader client.Reader
 }
 
-// LabelKeyAllowedArgoNamespace must be set to "true" on a Namespace object by a cluster
-// admin to permit GitOpsCluster CRs from other namespaces to write managed-cluster
-// secrets into it. Namespace labels require cluster-scoped update on namespaces, so a
-// namespaced tenant cannot grant this to their own namespace.
-const LabelKeyAllowedArgoNamespace = "apps.open-cluster-management.io/gitops-argo-namespace"
+// legacyArgoNamespaceAnnotation is stamped, exactly once, by ensureLegacyArgoNamespaceStamp the
+// first time this controller version reconciles a given GitOpsCluster -- BEFORE
+// initializeConditions populates status.conditions, since that would otherwise make every
+// subsequent reconcile indistinguishable from a CR that was already reconciled before. "true"
+// means this CR already had status.conditions set at that point, i.e. it was already reconciled
+// by a version of the controller that honored spec.argoServer.argoNamespace as a real namespace
+// override (see CLAUDE.md -> "Custom ArgoCD Namespace") -- GetEffectiveArgoNamespace keeps
+// honoring that field for it, forever, exactly as before, so existing hub-side multi-tenancy
+// setups are unaffected by the upgrade. "false" means this CR had no conditions yet (a genuinely
+// new CR, never reconciled before this controller version), so it always uses its own namespace --
+// spec.argoServer.argoNamespace is reserved for future use and has no effect on it. Once stamped,
+// the value is never re-derived or changed.
+const legacyArgoNamespaceAnnotation = "apps.open-cluster-management.io/legacy-argo-namespace"
 
-// verifyArgoNamespaceAuthorized ensures the controller is permitted to write
-// managed-cluster bearer-token secrets into argoNamespace on behalf of the given
-// GitOpsCluster. Same-namespace writes are always allowed. Cross-namespace writes are
-// allowed only when a cluster admin has explicitly labelled the target Namespace with
-// LabelKeyAllowedArgoNamespace=true. spec.argoServer.argoNamespace is tenant-controlled,
-// so without this gate a tenant could direct spoke tokens into a namespace they read.
-func (r *ReconcileGitOpsCluster) verifyArgoNamespaceAuthorized(instance *gitopsclusterV1beta1.GitOpsCluster, argoNamespace string) error {
-	if argoNamespace == instance.Namespace {
+// ensureLegacyArgoNamespaceStamp stamps legacyArgoNamespaceAnnotation on instance exactly once. A
+// no-op if the annotation is already present. Must be called before anything else mutates
+// instance.Status (in particular before initializeConditions), since the classification depends
+// on observing status.conditions in its pristine, pre-reconcile state.
+func (r *ReconcileGitOpsCluster) ensureLegacyArgoNamespaceStamp(ctx context.Context, instance *gitopsclusterV1beta1.GitOpsCluster) error {
+	if _, stamped := instance.Annotations[legacyArgoNamespaceAnnotation]; stamped {
 		return nil
 	}
 
-	ns := &v1.Namespace{}
-	if err := r.Get(context.TODO(), types.NamespacedName{Name: argoNamespace}, ns); err != nil {
-		return fmt.Errorf("unable to verify target argoNamespace %q: %w", argoNamespace, err)
+	value := "false"
+	if len(instance.Status.Conditions) > 0 {
+		value = "true"
 	}
 
-	if ns.GetLabels()[LabelKeyAllowedArgoNamespace] != "true" {
-		return fmt.Errorf("cross-namespace argoNamespace %q is not permitted: target Namespace must carry label %s=true",
-			argoNamespace, LabelKeyAllowedArgoNamespace)
+	if instance.Annotations == nil {
+		instance.Annotations = map[string]string{}
 	}
+	instance.Annotations[legacyArgoNamespaceAnnotation] = value
+
+	if err := r.Update(ctx, instance); err != nil {
+		return fmt.Errorf("failed to stamp %s=%s on GitOpsCluster %s/%s: %w",
+			legacyArgoNamespaceAnnotation, value, instance.Namespace, instance.Name, err)
+	}
+
+	klog.Infof("Stamped GitOpsCluster %s/%s with %s=%s", instance.Namespace, instance.Name, legacyArgoNamespaceAnnotation, value)
 
 	return nil
 }
 
-// GetEffectiveArgoNamespace returns the namespace where the ArgoCD instance actually lives.
-// This is spec.argoServer.argoNamespace if set, otherwise falls back to the GitOpsCluster
-// CR's own namespace. This must be used instead of gitOpsCluster.Namespace for any
-// operation that targets the ArgoCD instance (certs, secrets, service discovery, etc.).
+// GetEffectiveArgoNamespace returns the namespace where the ArgoCD instance actually lives. For a
+// CR stamped legacyArgoNamespaceAnnotation=true (already reconciled before this controller
+// version, see ensureLegacyArgoNamespaceStamp), this honors spec.argoServer.argoNamespace if set,
+// exactly like every previous version of this controller did, so an upgrade never silently
+// changes where an already-working GitOpsCluster looks for its ArgoCD instance. For every other CR
+// (stamped "false", or not yet stamped at all), this is always the GitOpsCluster CR's own
+// namespace, on both hub and spoke -- spec.argoServer.argoNamespace is reserved for future use and
+// is not consulted; to use a custom namespace, create the GitOpsCluster CR itself in that
+// namespace. This must be used instead of reading gitOpsCluster.Namespace directly for any
+// operation that targets the ArgoCD instance (certs, secrets, service discovery, etc.), so there
+// is a single call site to change if that ever needs to differ again.
 func GetEffectiveArgoNamespace(gitOpsCluster *gitopsclusterV1beta1.GitOpsCluster) string {
-	if gitOpsCluster.Spec.ArgoServer.ArgoNamespace != "" {
+	if gitOpsCluster.Annotations[legacyArgoNamespaceAnnotation] == "true" &&
+		gitOpsCluster.Spec.ArgoServer.ArgoNamespace != "" {
 		return gitOpsCluster.Spec.ArgoServer.ArgoNamespace
 	}
 	return gitOpsCluster.Namespace
@@ -545,6 +566,21 @@ func (r *ReconcileGitOpsCluster) reconcileGitOpsCluster(
 	gitOpsCluster gitopsclusterV1beta1.GitOpsCluster,
 	orphanSecretsList map[types.NamespacedName]string) (int, error) {
 	instance := gitOpsCluster.DeepCopy()
+
+	// Stamp legacyArgoNamespaceAnnotation before anything else touches instance.Status.
+	// GetEffectiveArgoNamespace below depends on it, and initializeConditions (right after this)
+	// would otherwise populate status.conditions and make the "was this CR ever reconciled before"
+	// signal meaningless on every subsequent reconcile. See the doc comment on
+	// legacyArgoNamespaceAnnotation for the full rationale.
+	if err := r.ensureLegacyArgoNamespaceStamp(ctx, instance); err != nil {
+		if isObjectGoneError(err) {
+			klog.Infof("GitOpsCluster %s was deleted during reconcile, aborting", instance.Namespace+"/"+instance.Name)
+			return 0, nil
+		}
+		klog.Errorf("failed to stamp legacy-argo-namespace annotation for GitOpsCluster %s: %s", instance.Namespace+"/"+instance.Name, err)
+		return 1, err
+	}
+
 	argoNamespace := GetEffectiveArgoNamespace(instance)
 
 	// Initialize all applicable conditions at the start
@@ -648,36 +684,9 @@ func (r *ReconcileGitOpsCluster) reconcileGitOpsCluster(
 		}
 	}
 
-	// 1a. Verify the controller is authorized to write managed-cluster secrets into the
-	// effective argo namespace. spec.argoServer.argoNamespace is tenant-supplied; without
-	// this gate a tenant could redirect spoke bearer-token secrets into a namespace they
-	// can read. The previous skipArgoNamespaceVerify annotation bypass has been removed
-	// because it was settable by the same tenant.
-	if err := r.verifyArgoNamespaceAuthorized(instance, argoNamespace); err != nil {
-		klog.Errorf("rejecting GitOpsCluster %s/%s: %v", instance.Namespace, instance.Name, err)
-
-		r.updateGitOpsClusterConditions(instance, "failed",
-			err.Error(),
-			map[string]ConditionUpdate{
-				gitopsclusterV1beta1.GitOpsClusterArgoServerVerified: {
-					Status:  metav1.ConditionFalse,
-					Reason:  gitopsclusterV1beta1.ReasonInvalidConfiguration,
-					Message: err.Error(),
-				},
-			})
-
-		if err2 := r.Client.Status().Update(context.TODO(), instance); err2 != nil {
-			klog.Errorf("failed to update GitOpsCluster %s status, will try again: %s", instance.Namespace+"/"+instance.Name, err2)
-			return 1, err2
-		}
-
-		return 1, err
-	}
-
-	// 1b. Verify that the effective argo namespace is a valid ArgoCD namespace.
-	// The skipArgoNamespaceVerify annotation is honoured only for the liveness probe below
-	// (service-label discovery may lag operator upgrades); it no longer bypasses the
-	// authorization gate in 1a.
+	// 1. Verify that the effective argo namespace (the GitOpsCluster CR's own namespace) is a
+	// valid ArgoCD namespace. The skipArgoNamespaceVerify annotation is honoured only for the
+	// liveness probe below (service-label discovery may lag operator upgrades).
 	if !r.VerifyArgocdNamespace(argoNamespace) &&
 		annotations["skipArgoNamespaceVerify"] != "true" {
 		klog.Info("invalid argocd namespace because argo server pod was not found")

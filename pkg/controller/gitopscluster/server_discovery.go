@@ -237,10 +237,7 @@ func (r *ReconcileGitOpsCluster) DiscoverServerAddressAndPort(ctx context.Contex
 		return nil
 	}
 
-	argoNamespace := gitOpsCluster.Spec.ArgoServer.ArgoNamespace
-	if argoNamespace == "" {
-		argoNamespace = utils.GitOpsNamespace
-	}
+	argoNamespace := GetEffectiveArgoNamespace(gitOpsCluster)
 
 	var serverAddress string
 	var serverPort string

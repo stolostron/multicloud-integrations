@@ -16,7 +16,15 @@ package gitopsaddon
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -25,10 +33,54 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
+
+// testCertWithIssuerCN generates a PEM-encoded certificate whose Issuer.CommonName is issuerCN
+// (self-signed when issuerCN == subjectCN, otherwise signed by a throwaway "parent" key — the
+// signature itself is never cryptographically verified by clientCertMatchesCurrentCA, which only
+// compares the Issuer/Subject name fields, so a real CA relationship isn't needed for this test).
+func testCertWithIssuerCN(t *testing.T, subjectCN, issuerCN string) []byte {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: subjectCN},
+		NotBefore:    time.Now(),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+
+	parent := template
+	signerKey := key
+	if issuerCN != subjectCN {
+		parent = &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: issuerCN},
+			NotBefore:    time.Now(),
+			NotAfter:     time.Now().Add(time.Hour),
+		}
+		parentKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("failed to generate parent key: %v", err)
+		}
+		signerKey = parentKey
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signerKey)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
+}
 
 func TestSecretReconciler_Reconcile(t *testing.T) {
 	g := NewWithT(t)
@@ -1020,4 +1072,115 @@ func TestGetTargetNamespace(t *testing.T) {
 		g := NewWithT(t)
 		g.Expect(getTargetNamespace()).To(Equal(GitOpsNamespace))
 	})
+}
+
+func TestClientCertMatchesCurrentCA(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+
+	newReconciler := func(objs ...client.Object) *SecretReconciler {
+		return &SecretReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+			Scheme: scheme,
+		}
+	}
+
+	t.Run("matches when client cert issuer equals CA subject", func(t *testing.T) {
+		g := NewWithT(t)
+		caSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: ArgoCDAgentCASecretName, Namespace: "my-gitops-2"},
+			Data:       map[string][]byte{"ca.crt": testCertWithIssuerCN(t, "argocd-agent-ca@2", "argocd-agent-ca@2")},
+		}
+		r := newReconciler(caSecret)
+		sourceSecret := &corev1.Secret{
+			Data: map[string][]byte{"tls.crt": testCertWithIssuerCN(t, "agent-client", "argocd-agent-ca@2")},
+		}
+
+		matches, err := r.clientCertMatchesCurrentCA(context.TODO(), sourceSecret, "my-gitops-2")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(matches).To(BeTrue())
+	})
+
+	t.Run("mismatches when client cert was signed by a stale CA", func(t *testing.T) {
+		g := NewWithT(t)
+		caSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: ArgoCDAgentCASecretName, Namespace: "my-gitops-2"},
+			Data:       map[string][]byte{"ca.crt": testCertWithIssuerCN(t, "argocd-agent-ca@2", "argocd-agent-ca@2")},
+		}
+		r := newReconciler(caSecret)
+		// Signed against a different (e.g. pre-migration) CA than what's currently in my-gitops-2.
+		sourceSecret := &corev1.Secret{
+			Data: map[string][]byte{"tls.crt": testCertWithIssuerCN(t, "agent-client", "argocd-agent-ca@1")},
+		}
+
+		matches, err := r.clientCertMatchesCurrentCA(context.TODO(), sourceSecret, "my-gitops-2")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(matches).To(BeFalse())
+	})
+
+	t.Run("treats missing CA secret as indeterminate, not a mismatch", func(t *testing.T) {
+		g := NewWithT(t)
+		r := newReconciler()
+		sourceSecret := &corev1.Secret{
+			Data: map[string][]byte{"tls.crt": testCertWithIssuerCN(t, "agent-client", "argocd-agent-ca@1")},
+		}
+
+		matches, err := r.clientCertMatchesCurrentCA(context.TODO(), sourceSecret, "my-gitops-2")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(matches).To(BeTrue())
+	})
+
+	t.Run("treats missing tls.crt key as indeterminate, not a mismatch", func(t *testing.T) {
+		g := NewWithT(t)
+		caSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: ArgoCDAgentCASecretName, Namespace: "my-gitops-2"},
+			Data:       map[string][]byte{"ca.crt": testCertWithIssuerCN(t, "argocd-agent-ca@2", "argocd-agent-ca@2")},
+		}
+		r := newReconciler(caSecret)
+		sourceSecret := &corev1.Secret{Data: map[string][]byte{}}
+
+		matches, err := r.clientCertMatchesCurrentCA(context.TODO(), sourceSecret, "my-gitops-2")
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(matches).To(BeTrue())
+	})
+}
+
+// TestReconcileDeletesStaleSourceSecretOnCAMismatch is the end-to-end regression test for the
+// "Demo 4" migration scenario: a client cert signed against the pre-migration CA must never be
+// copied into the target namespace — the source secret should be deleted instead, forcing the
+// CSR signer to reissue it against the current CA.
+func TestReconcileDeletesStaleSourceSecretOnCAMismatch(t *testing.T) {
+	g := NewWithT(t)
+
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+
+	targetNs := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "my-gitops-2"}}
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: ArgoCDAgentCASecretName, Namespace: "my-gitops-2"},
+		Data:       map[string][]byte{"ca.crt": testCertWithIssuerCN(t, "argocd-agent-ca@2", "argocd-agent-ca@2")},
+	}
+	sourceSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: getSourceSecretName(), Namespace: DefaultSourceNamespace},
+		Data: map[string][]byte{
+			"tls.crt": testCertWithIssuerCN(t, "agent-client", "argocd-agent-ca@1"), // stale, pre-migration CA
+			"tls.key": []byte("test-key"),
+		},
+	}
+
+	t.Setenv("ARGOCD_NAMESPACE", "my-gitops-2")
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(targetNs, caSecret, sourceSecret).Build()
+	reconciler := &SecretReconciler{Client: fakeClient, Scheme: scheme}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: getSourceSecretName(), Namespace: DefaultSourceNamespace}}
+	result, err := reconciler.Reconcile(context.TODO(), req)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(result.RequeueAfter).To(Equal(30 * time.Second))
+
+	// The stale source secret must be gone...
+	g.Expect(fakeClient.Get(context.TODO(), req.NamespacedName, &corev1.Secret{})).To(HaveOccurred())
+
+	// ...and the stale cert must never have been copied into the target namespace.
+	targetErr := fakeClient.Get(context.TODO(), types.NamespacedName{Name: TargetSecretName, Namespace: "my-gitops-2"}, &corev1.Secret{})
+	g.Expect(targetErr).To(HaveOccurred())
 }

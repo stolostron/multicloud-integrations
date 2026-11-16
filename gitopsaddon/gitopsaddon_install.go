@@ -173,9 +173,15 @@ func (r *GitopsAddonReconciler) installViaOLMSubscription(ctx context.Context) e
 	}
 	klog.Info("ArgoCD operator is ready (OLM mode)")
 
-	gitopsNsKey := types.NamespacedName{Name: GitOpsNamespace}
+	// Create/update the namespace where the ArgoCD CR will actually live. Defaults to
+	// GitOpsNamespace ("openshift-gitops") but honors an ARGOCD_NAMESPACE override from the
+	// AddOnDeploymentConfig (set by the hub controller's CreateAddOnDeploymentConfig to
+	// GetEffectiveArgoNamespace(gitOpsCluster)) so a custom hub/spoke namespace gets created
+	// here before the Policy tries to enforce the ArgoCD CR into it.
+	argoNamespace := getArgoCDNamespace()
+	gitopsNsKey := types.NamespacedName{Name: argoNamespace}
 	if err := r.CreateUpdateNamespace(gitopsNsKey); err != nil {
-		return fmt.Errorf("failed to create/update %s namespace: %w", GitOpsNamespace, err)
+		return fmt.Errorf("failed to create/update %s namespace: %w", argoNamespace, err)
 	}
 
 	return nil
@@ -208,9 +214,13 @@ func (r *GitopsAddonReconciler) installViaEmbeddedManifests() error {
 	}
 	klog.Info("ArgoCD operator is ready")
 
-	gitopsNsKey := types.NamespacedName{Name: GitOpsNamespace}
+	// Create/update the namespace where the ArgoCD CR will actually live. See the matching
+	// comment in installViaOLM above for why this uses getArgoCDNamespace() (ARGOCD_NAMESPACE
+	// override) rather than the fixed GitOpsNamespace default.
+	argoNamespace := getArgoCDNamespace()
+	gitopsNsKey := types.NamespacedName{Name: argoNamespace}
 	if err := r.CreateUpdateNamespace(gitopsNsKey); err != nil {
-		return fmt.Errorf("failed to create/update %s namespace: %w", GitOpsNamespace, err)
+		return fmt.Errorf("failed to create/update %s namespace: %w", argoNamespace, err)
 	}
 
 	return nil
@@ -282,6 +292,71 @@ func getOLMEnvOrDefault(envKey, defaultValue string) string {
 		return v
 	}
 	return defaultValue
+}
+
+// defaultOLMSubscriptionEnv returns the config.env for a brand-new OLM subscription.
+// ARGOCD_CLUSTER_CONFIG_NAMESPACES defaults to "*" so every ArgoCD instance the operator
+// reconciles on this cluster — regardless of which namespace it lives in — gets cluster-scoped
+// RBAC, matching the default the non-OCP embedded-chart install path already uses (see
+// chartValues() in gitopsaddon_utils.go). Customers who want stricter RBAC isolation between
+// multiple ArgoCD instances on the same cluster can narrow this value by hand after install;
+// preserveOLMSubscriptionEnv (below) makes sure a later reconcile never resets it back to "*".
+func defaultOLMSubscriptionEnv() []interface{} {
+	return []interface{}{
+		map[string]interface{}{
+			"name":  "DISABLE_DEFAULT_ARGOCD_INSTANCE",
+			"value": "true",
+		},
+		map[string]interface{}{
+			"name":  "ARGOCD_CLUSTER_CONFIG_NAMESPACES",
+			"value": "*",
+		},
+	}
+}
+
+// preserveOLMSubscriptionEnv returns the config.env to use when updating or recreating an
+// existing OLM subscription: the existing env list, untouched, so a customer's manual edits
+// (e.g. narrowing ARGOCD_CLUSTER_CONFIG_NAMESPACES to a specific list for RBAC isolation between
+// multiple ArgoCD instances on one cluster) survive across reconciles instead of being reset to
+// the default every time the subscription's other fields change. Only adds
+// ARGOCD_CLUSTER_CONFIG_NAMESPACES when it's entirely absent from the existing env (e.g. a
+// subscription created before this default existed) — it never overwrites an existing value.
+func preserveOLMSubscriptionEnv(existing *unstructured.Unstructured) []interface{} {
+	existingEnv, found, _ := unstructured.NestedSlice(existing.Object, "spec", "config", "env")
+	if !found || len(existingEnv) == 0 {
+		return defaultOLMSubscriptionEnv()
+	}
+
+	for _, e := range existingEnv {
+		if em, ok := e.(map[string]interface{}); ok {
+			if name, _, _ := unstructured.NestedString(em, "name"); name == "ARGOCD_CLUSTER_CONFIG_NAMESPACES" {
+				return existingEnv
+			}
+		}
+	}
+
+	return append(existingEnv, map[string]interface{}{
+		"name":  "ARGOCD_CLUSTER_CONFIG_NAMESPACES",
+		"value": "*",
+	})
+}
+
+// olmSubscriptionEnvMissingClusterConfigNamespaces reports whether the existing subscription's
+// config.env has no ARGOCD_CLUSTER_CONFIG_NAMESPACES entry at all — i.e. it predates this default
+// (or a customer stripped it entirely) and needs one added via preserveOLMSubscriptionEnv.
+func olmSubscriptionEnvMissingClusterConfigNamespaces(existing *unstructured.Unstructured) bool {
+	existingEnv, found, _ := unstructured.NestedSlice(existing.Object, "spec", "config", "env")
+	if !found {
+		return true
+	}
+	for _, e := range existingEnv {
+		if em, ok := e.(map[string]interface{}); ok {
+			if name, _, _ := unstructured.NestedString(em, "name"); name == "ARGOCD_CLUSTER_CONFIG_NAMESPACES" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // olmSubscriptionSpecChanged returns true when any of the four user-visible spec
@@ -382,11 +457,11 @@ func (r *GitopsAddonReconciler) recoverFromFailedWebhookInstallPlan(ctx context.
 //
 // Scenario B — InstallPlan already deleted, installedCSV still set:
 //
-//  Same root cause as Scenario A, but the stale Complete InstallPlan has already been
-//  deleted (e.g. manually by the operator or by a previous recovery attempt). OLM still
-//  sees installedCSV set in the subscription status and considers the operator installed,
-//  so it does NOT issue a new InstallPlan. The addon is stuck waiting for the operator
-//  deployment which will never appear.
+//	Same root cause as Scenario A, but the stale Complete InstallPlan has already been
+//	deleted (e.g. manually by the operator or by a previous recovery attempt). OLM still
+//	sees installedCSV set in the subscription status and considers the operator installed,
+//	so it does NOT issue a new InstallPlan. The addon is stuck waiting for the operator
+//	deployment which will never appear.
 func (r *GitopsAddonReconciler) recoverFromGhostCompleteInstallPlan(ctx context.Context) error {
 	subName := getOLMEnvOrDefault("OLM_SUBSCRIPTION_NAME", "openshift-gitops-operator")
 	subNamespace := getOLMEnvOrDefault("OLM_SUBSCRIPTION_NAMESPACE", GitOpsOperatorNamespace)
@@ -473,7 +548,6 @@ func (r *GitopsAddonReconciler) recoverFromGhostCompleteInstallPlan(ctx context.
 	return nil
 }
 
-
 // It also returns true when the subscription has the InstallPlanMissing condition,
 // which forces a delete-and-recreate cycle.
 // Returns false for pre-existing subscriptions not owned by the gitopsaddon label.
@@ -547,12 +621,7 @@ func (r *GitopsAddonReconciler) createOrUpdateOLMSubscription(ctx context.Contex
 				"sourceNamespace":     sourceNamespace,
 				"installPlanApproval": installPlanApproval,
 				"config": map[string]interface{}{
-					"env": []interface{}{
-						map[string]interface{}{
-							"name":  "DISABLE_DEFAULT_ARGOCD_INSTANCE",
-							"value": "true",
-						},
-					},
+					"env": defaultOLMSubscriptionEnv(),
 				},
 			},
 		},
@@ -588,6 +657,14 @@ func (r *GitopsAddonReconciler) createOrUpdateOLMSubscription(ctx context.Contex
 
 	labels := existing.GetLabels()
 	if labels != nil && labels[GitOpsAddonLabelKey] == GitOpsAddonLabelValue {
+		// Preserve the existing subscription's env vars across both the recreate-on-
+		// InstallPlanMissing path and the Update path below, instead of resetting them to
+		// defaultOLMSubscriptionEnv()'s hardcoded values — see preserveOLMSubscriptionEnv's
+		// doc comment for why.
+		if err := unstructured.SetNestedSlice(sub.Object, preserveOLMSubscriptionEnv(existing), "spec", "config", "env"); err != nil {
+			return fmt.Errorf("failed to preserve existing OLM subscription env for %s: %w", subName, err)
+		}
+
 		// Check for InstallPlanMissing condition — if present, delete and recreate
 		// to force OLM to generate a new install plan
 		conditions, _, _ := unstructured.NestedSlice(existing.Object, "status", "conditions")
@@ -620,11 +697,18 @@ func (r *GitopsAddonReconciler) createOrUpdateOLMSubscription(ctx context.Contex
 		// Skip the Update call when nothing meaningful has changed.  An unconditional
 		// Update bumps resourceVersion on the server, which triggers OLM watches and
 		// can cause unnecessary InstallPlan creation and rolling addon pod restarts.
-		if !olmSubscriptionSpecChanged(existing, channel, source, sourceNamespace, installPlanApproval) {
-			klog.V(4).Infof("OLM subscription %s spec unchanged, skipping update", subName)
+		// A subscription created before ARGOCD_CLUSTER_CONFIG_NAMESPACES became a default
+		// still needs exactly one Update to self-heal that missing value, even when the
+		// four visible spec fields haven't changed — otherwise preserveOLMSubscriptionEnv's
+		// in-memory addition above would never actually reach the live object.
+		specChanged := olmSubscriptionSpecChanged(existing, channel, source, sourceNamespace, installPlanApproval)
+		needsClusterConfigNamespaces := olmSubscriptionEnvMissingClusterConfigNamespaces(existing)
+		if !specChanged && !needsClusterConfigNamespaces {
+			klog.Infof("OLM subscription %s spec unchanged, skipping update", subName)
 			return nil
 		}
-		klog.Infof("OLM subscription %s spec changed, updating", subName)
+		klog.Infof("OLM subscription %s needs update (specChanged=%t, addingClusterConfigNamespaces=%t)",
+			subName, specChanged, needsClusterConfigNamespaces)
 		sub.SetResourceVersion(existing.GetResourceVersion())
 		return r.Update(ctx, sub)
 	}

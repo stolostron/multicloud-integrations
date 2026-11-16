@@ -28,7 +28,6 @@ import (
 	spokeclusterv1 "open-cluster-management.io/api/cluster/v1"
 	workv1 "open-cluster-management.io/api/work/v1"
 	gitopsclusterV1beta1 "open-cluster-management.io/multicloud-integrations/pkg/apis/apps/v1beta1"
-	"open-cluster-management.io/multicloud-integrations/pkg/utils"
 )
 
 // hasSkipHubCAPropagationAnnotation returns true when the GitOpsCluster has the
@@ -63,12 +62,15 @@ func (r *ReconcileGitOpsCluster) PropagateHubCA(
 			continue
 		}
 
-		// The CA secret is delivered into the SPOKE's ArgoCD namespace, which is always the
-		// fixed utils.GitOpsNamespace -- NOT GetEffectiveArgoNamespace(gitOpsCluster) (the hub's
-		// own, possibly-custom ArgoCD namespace). See the matching comment in
-		// argocd_policy.go's generateArgoCDPolicyYaml for why reusing the hub's namespace here
-		// is wrong: the spoke has no reason to have a namespace matching the hub's.
-		managedNamespace := utils.GitOpsNamespace
+		// The CA secret is delivered into the SPOKE's ArgoCD namespace, which is
+		// GetEffectiveArgoNamespace(gitOpsCluster) -- the SAME effective namespace used to read
+		// the CA cert from the hub above (hubNamespace). Custom-namespace support requires an
+		// identical namespace name on hub and spoke (mismatched hub/spoke namespaces remain out
+		// of scope/unsupported), so the hub's and spoke's namespace are, by contract, always the
+		// same value here. See the matching comment in argocd_policy.go's
+		// generateArgoCDPolicyYaml and addon_management.go's CreateAddOnDeploymentConfig for the
+		// other two places this same effective namespace is propagated to the spoke.
+		managedNamespace := hubNamespace
 
 		manifestWork := r.createArgoCDAgentManifestWork(managedCluster.Name, managedNamespace, caCert)
 

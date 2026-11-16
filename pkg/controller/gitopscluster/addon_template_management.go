@@ -168,7 +168,7 @@ func (r *ReconcileGitOpsCluster) EnsureAddOnTemplate(gitOpsCluster *gitopscluste
 	// cluster's gitops-addon ManifestWork/Deployment (same class of bug already fixed for
 	// AddOnDeploymentConfig via customizedVariablesEqual in addon_management.go) - so only a real
 	// content difference may trigger the update.
-	desiredManifests := buildAddonManifests(gitOpsCluster.Namespace, addonImage)
+	desiredManifests := buildAddonManifests(argoNamespace, addonImage)
 
 	existingTemplate := &addonv1alpha1.AddOnTemplate{}
 	err = r.Get(context.Background(), types.NamespacedName{Name: templateName}, existingTemplate)

@@ -57,7 +57,7 @@ func (r *GitopsAddonCleanupReconciler) uninstallGitopsAgent(ctx context.Context)
 // uninstallGitopsAgentInternal performs the actual uninstall logic. The addon never runs on
 // local-cluster (the hub), so this is always a full cleanup on a real managed cluster.
 func uninstallGitopsAgentInternal(ctx context.Context, c client.Client, gitopsOperatorNS string) error {
-	klog.Infof("Starting Gitops agent addon uninstall - gitopsOperatorNS: %s, gitopsNS: %s", gitopsOperatorNS, GitOpsNamespace)
+	klog.Infof("Starting Gitops agent addon uninstall - gitopsOperatorNS: %s, gitopsNS: %s", gitopsOperatorNS, getArgoCDNamespace())
 
 	return uninstallOnManagedCluster(ctx, c, gitopsOperatorNS)
 }

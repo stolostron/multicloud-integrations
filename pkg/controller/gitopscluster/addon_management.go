@@ -55,12 +55,16 @@ func (r *ReconcileGitOpsCluster) CreateAddOnDeploymentConfig(gitOpsCluster *gito
 	}
 
 	// ARGOCD_NAMESPACE tells the gitopsaddon agent which namespace to install ArgoCD into ON
-	// THE SPOKE. This is always the fixed utils.GitOpsNamespace -- NOT
-	// GetEffectiveArgoNamespace(gitOpsCluster) (the HUB's own, possibly-custom ArgoCD
-	// namespace, e.g. "argocd-principal"). The spoke has no reason to have a namespace named
-	// after wherever the hub's GitOpsCluster CR happens to live; see the matching comment in
-	// argocd_policy.go's generateArgoCDPolicyYaml for the full explanation of this bug.
-	managedVariables["ARGOCD_NAMESPACE"] = utils.GitOpsNamespace
+	// THE SPOKE. This is GetEffectiveArgoNamespace(gitOpsCluster) -- the same effective
+	// namespace used for every hub-side ArgoCD/agent operation (certs, cluster secrets, CA
+	// propagation, the Policy-enforced ArgoCD CR -- see argocd_policy.go's
+	// generateArgoCDPolicyYaml). Custom-namespace support (e.g. "argocd-principal" instead of
+	// "openshift-gitops") requires the SAME namespace name on hub and spoke -- mismatched
+	// hub/spoke namespaces are explicitly out of scope and not supported -- so propagating the
+	// hub's effective namespace here is correct, not a bug: it is the single source of truth
+	// that keeps the Policy's enforced ArgoCD CR namespace, the CA ManifestWork delivery
+	// namespace, and the addon's own ArgoCD install namespace all consistent.
+	managedVariables["ARGOCD_NAMESPACE"] = GetEffectiveArgoNamespace(gitOpsCluster)
 
 	// Extract variables from GitOpsAddon and ArgoCDAgent specs with proper precedence
 	r.ExtractVariablesFromGitOpsCluster(gitOpsCluster, managedVariables, agentImageOverride)
