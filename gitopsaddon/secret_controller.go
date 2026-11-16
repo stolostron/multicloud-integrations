@@ -16,6 +16,8 @@ package gitopsaddon
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"strings"
@@ -38,6 +40,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
+
+// ArgoCDAgentCASecretName is the name of the CA secret the principal's signing CA is
+// propagated into on the spoke (see createArgoCDAgentManifestWork in
+// pkg/controller/gitopscluster/propagate_hub_ca.go, which delivers it under the "ca.crt" key).
+const ArgoCDAgentCASecretName = "argocd-agent-ca" // #nosec G101
 
 const (
 	TargetSecretName       = "argocd-agent-client-tls" // #nosec G101
@@ -280,6 +287,25 @@ func (r *SecretReconciler) Reconcile(ctx context.Context, request reconcile.Requ
 		return reconcile.Result{}, err
 	}
 
+	// The CSR signer that issues sourceSecret only rotates it near cert expiry (~80% of
+	// lifetime) — it has no way to know when GetEffectiveArgoNamespace/SigningCARef changes
+	// out from under it (e.g. a GitOpsCluster migrating to a new namespace per "Demo 4" in
+	// docs/custom-argocd-namespace-agent-mode.md). A still-valid-but-wrong-CA cert would
+	// otherwise sit here for hours, failing the agent's mTLS handshake to the principal with
+	// "tls: certificate required". Detect that mismatch ourselves and force reissuance by
+	// deleting the source secret, rather than ever propagating a cert we know won't work.
+	if matches, err := r.clientCertMatchesCurrentCA(ctx, sourceSecret, targetNamespace); err != nil {
+		klog.Warningf("Could not verify client cert against current CA in %s, proceeding with copy: %v", targetNamespace, err)
+	} else if !matches {
+		klog.Warningf("Client cert in %s was signed by a different CA than the current %s/%s — "+
+			"deleting it to force immediate reissuance instead of waiting for the ~80%%-lifetime rotation",
+			request.NamespacedName, targetNamespace, ArgoCDAgentCASecretName)
+		if err := r.Delete(ctx, sourceSecret); err != nil && !errors.IsNotFound(err) {
+			return reconcile.Result{}, fmt.Errorf("failed to delete stale source secret %s: %w", request.NamespacedName, err)
+		}
+		return reconcile.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+
 	// Check if target already exists and is up-to-date
 	targetSecretKey := types.NamespacedName{
 		Name:      TargetSecretName,
@@ -317,6 +343,56 @@ func (r *SecretReconciler) Reconcile(ctx context.Context, request reconcile.Requ
 }
 
 // secretDataEqual is defined in gitopsaddon_install.go (shared within the package)
+
+// clientCertMatchesCurrentCA reports whether sourceSecret's client certificate was issued by
+// the CA currently in targetNamespace's argocd-agent-ca secret. Returns true (no mismatch
+// blocking the copy) whenever either cert can't be read or parsed — this check should only
+// ever actively block on a confirmed mismatch, never on a transient/bootstrap state, since
+// wrongly deleting a perfectly good source secret would just force an unnecessary CSR cycle.
+func (r *SecretReconciler) clientCertMatchesCurrentCA(ctx context.Context, sourceSecret *corev1.Secret, targetNamespace string) (bool, error) {
+	clientCertPEM, ok := sourceSecret.Data["tls.crt"]
+	if !ok {
+		return true, nil
+	}
+	clientCert, err := firstCertFromPEM(clientCertPEM)
+	if err != nil {
+		return true, fmt.Errorf("failed to parse client cert: %w", err)
+	}
+
+	caSecret := &corev1.Secret{}
+	caKey := types.NamespacedName{Name: ArgoCDAgentCASecretName, Namespace: targetNamespace}
+	if err := r.Get(ctx, caKey, caSecret); err != nil {
+		if errors.IsNotFound(err) {
+			// CA hasn't landed in the target namespace yet (e.g. first-ever install) —
+			// nothing to compare against.
+			return true, nil
+		}
+		return true, fmt.Errorf("failed to get %s: %w", caKey, err)
+	}
+
+	caCertPEM, ok := caSecret.Data["ca.crt"]
+	if !ok {
+		caCertPEM, ok = caSecret.Data["tls.crt"]
+		if !ok {
+			return true, nil
+		}
+	}
+	caCert, err := firstCertFromPEM(caCertPEM)
+	if err != nil {
+		return true, fmt.Errorf("failed to parse CA cert: %w", err)
+	}
+
+	return clientCert.Issuer.CommonName == caCert.Subject.CommonName, nil
+}
+
+// firstCertFromPEM decodes the first PEM-encoded certificate block from data.
+func firstCertFromPEM(data []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM block found")
+	}
+	return x509.ParseCertificate(block.Bytes)
+}
 
 // restartAgentDeployments performs a rolling restart of ArgoCD agent Deployments
 // in the target namespace so they pick up the renewed TLS certificate.

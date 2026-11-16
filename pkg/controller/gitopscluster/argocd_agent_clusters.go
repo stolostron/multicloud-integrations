@@ -231,7 +231,7 @@ func (r *ReconcileGitOpsCluster) CreateArgoCDAgentClusters(
 ) error {
 	klog.Infof("Creating ArgoCD agent cluster secrets for %d managed clusters", len(managedClusters))
 
-	argoNamespace := gitOpsCluster.Spec.ArgoServer.ArgoNamespace
+	argoNamespace := GetEffectiveArgoNamespace(gitOpsCluster)
 
 	if argoNamespace == "" {
 		return fmt.Errorf("ArgoCDnamespace must not be empty")

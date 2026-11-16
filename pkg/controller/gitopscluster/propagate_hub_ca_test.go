@@ -299,11 +299,12 @@ func TestPropagateHubCA(t *testing.T) {
 			expectedError:   true,
 		},
 		{
-			// Reproduces the bug where a GitOpsCluster living in a custom hub namespace (e.g.
-			// "argocd-principal") caused the argocd-agent-ca secret to be delivered into that
-			// SAME namespace on the managed cluster via the ManifestWork, instead of the fixed
-			// spoke namespace where the agent's ArgoCD instance actually lives.
-			name: "GitOpsCluster in custom hub namespace still delivers CA into openshift-gitops on the spoke",
+			// Custom-namespace support: a GitOpsCluster living in a custom hub namespace (e.g.
+			// "argocd-principal") must deliver the argocd-agent-ca secret into that SAME
+			// namespace on the managed cluster via the ManifestWork, since custom-namespace
+			// support requires the hub and every spoke to use an identical namespace name
+			// (mismatched hub/spoke namespaces are explicitly out of scope/unsupported).
+			name: "GitOpsCluster in custom hub namespace delivers CA into the SAME custom namespace on the spoke",
 			gitOpsCluster: &gitopsclusterV1beta1.GitOpsCluster{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-cluster",
@@ -346,8 +347,8 @@ func TestPropagateHubCA(t *testing.T) {
 				secret := &v1.Secret{}
 				err = json.Unmarshal(mw.Spec.Workload.Manifests[0].RawExtension.Raw, secret)
 				require.NoError(t, err)
-				assert.Equal(t, utils.GitOpsNamespace, secret.Namespace,
-					"the CA secret must always land in the fixed spoke namespace, never the hub's custom ArgoCD namespace")
+				assert.Equal(t, "argocd-principal", secret.Namespace,
+					"the CA secret must land in the hub's own custom ArgoCD namespace on the spoke too, since hub and spoke must match")
 			},
 		},
 	}

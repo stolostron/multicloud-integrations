@@ -88,10 +88,7 @@ func (r *ReconcileGitOpsCluster) HealAgentVersionDrift(instance *gitopsclusterV1
 		return "", nil
 	}
 
-	argoCDNamespace := instance.Spec.ArgoServer.ArgoNamespace
-	if argoCDNamespace == "" {
-		argoCDNamespace = "openshift-gitops"
-	}
+	argoCDNamespace := GetEffectiveArgoNamespace(instance)
 
 	ctx := context.TODO()
 
@@ -366,10 +363,7 @@ func (m *principalDeploymentMapper) Map(ctx context.Context, deploy *appsv1.Depl
 	var requests []reconcile.Request
 	for i := range gitopsClusterList.Items {
 		gc := &gitopsClusterList.Items[i]
-		argoCDNs := "openshift-gitops"
-		if gc.Spec.ArgoServer.ArgoNamespace != "" {
-			argoCDNs = gc.Spec.ArgoServer.ArgoNamespace
-		}
+		argoCDNs := GetEffectiveArgoNamespace(gc)
 		if argoCDNs != deploy.Namespace {
 			continue
 		}

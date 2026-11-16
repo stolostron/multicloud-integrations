@@ -84,23 +84,28 @@ func TestGenerateArgoCDPolicyYaml(t *testing.T) {
 	assert.Contains(t, yamlString, "remediationAction: enforce")
 	// ArgoCD CR should be orphaned when policy is deleted (cleanup job handles deletion)
 	assert.Contains(t, yamlString, "pruneObjectBehavior: None")
-	// The ArgoCD CR the Policy enforces on the MANAGED cluster must always target the fixed
-	// utils.GitOpsNamespace ("openshift-gitops"), never the hub's own (possibly different)
-	// effective ArgoCD namespace -- see TestGenerateArgoCDPolicyYaml_SpokeNamespaceIsAlwaysFixed
-	// below for the case where those two actually differ.
+	// The ArgoCD CR the Policy enforces on the MANAGED cluster must target
+	// GetEffectiveArgoNamespace(&gitOpsCluster) -- here, no spec.argoServer.argoNamespace is
+	// set, so that's the GitOpsCluster CR's own namespace ("openshift-gitops"). See
+	// TestGenerateArgoCDPolicyYaml_SpokeNamespaceMatchesHubEffectiveNamespace below for the
+	// custom-namespace case.
 	assert.Contains(t, yamlString, "namespace: 'openshift-gitops'",
-		"the managed-cluster ArgoCD CR must always land in the standard openshift-gitops namespace")
+		"the managed-cluster ArgoCD CR must land in the GitOpsCluster's effective ArgoCD namespace")
 	assert.NotContains(t, yamlString, "local-cluster",
 		"the Policy must never target local-cluster - it already has its own ArgoCD instance and is not an addon-install target")
 }
 
-// TestGenerateArgoCDPolicyYaml_SpokeNamespaceIsAlwaysFixed reproduces the bug where a
-// GitOpsCluster living in a custom hub namespace (e.g. "argocd-principal") caused the Policy to
-// enforce the ArgoCD CR and default AppProject in that SAME namespace on the MANAGED cluster,
-// where it doesn't exist -- the Policy went permanently NonCompliant with "namespaces
-// '<hub-namespace>' not found". The managed-cluster namespace must always be the fixed
-// utils.GitOpsNamespace regardless of where the hub's own GitOpsCluster/ArgoCD instance lives.
-func TestGenerateArgoCDPolicyYaml_SpokeNamespaceIsAlwaysFixed(t *testing.T) {
+// TestGenerateArgoCDPolicyYaml_SpokeNamespaceMatchesHubEffectiveNamespace covers a GitOpsCluster
+// living in (or explicitly configured with, via spec.argoServer.argoNamespace) a custom ArgoCD
+// namespace (e.g. "argocd-principal"). Custom-namespace support for the argocd-agent
+// principal/agent integration requires the hub and every spoke to use an IDENTICAL namespace
+// name -- mismatched hub/spoke namespaces are explicitly out of scope/unsupported. Given that
+// contract, the Policy enforcing the ArgoCD CR and default AppProject on the MANAGED cluster
+// must target that SAME custom namespace (GetEffectiveArgoNamespace), not the fixed
+// "openshift-gitops" default, so the addon's own install path (which reads the matching
+// ARGOCD_NAMESPACE AddOnDeploymentConfig variable -- see CreateAddOnDeploymentConfig in
+// addon_management.go) and the Policy agree on where the ArgoCD CR actually lives.
+func TestGenerateArgoCDPolicyYaml_SpokeNamespaceMatchesHubEffectiveNamespace(t *testing.T) {
 	enabled := true
 	gitOpsCluster := gitopsclusterV1beta1.GitOpsCluster{
 		ObjectMeta: metav1.ObjectMeta{
@@ -126,14 +131,14 @@ func TestGenerateArgoCDPolicyYaml_SpokeNamespaceIsAlwaysFixed(t *testing.T) {
 	assert.Contains(t, yamlString, "namespace: argocd-principal",
 		"the Policy's own hub-side metadata must stay in the GitOpsCluster's namespace")
 
-	// But the object-template contents -- the ArgoCD CR AND the default AppProject (agent is not
+	// The object-template contents -- the ArgoCD CR AND the default AppProject (agent is not
 	// enabled in this fixture, so both are included) that get enforced ON THE MANAGED CLUSTER --
-	// must always target the fixed spoke namespace, never the hub's.
+	// must target that SAME custom namespace, since hub and spoke namespaces must match.
 	assert.Contains(t, yamlString, "kind: AppProject")
-	assert.Equal(t, 2, strings.Count(yamlString, "namespace: 'openshift-gitops'"),
-		"both the managed-cluster ArgoCD CR and AppProject must land in openshift-gitops even when the hub's own GitOpsCluster lives elsewhere")
-	assert.NotContains(t, yamlString, "namespace: 'argocd-principal'",
-		"the managed-cluster object-templates must never be targeted at the hub's own custom ArgoCD namespace")
+	assert.Equal(t, 2, strings.Count(yamlString, "namespace: 'argocd-principal'"),
+		"both the managed-cluster ArgoCD CR and AppProject must land in the hub's own custom ArgoCD namespace")
+	assert.NotContains(t, yamlString, "namespace: 'openshift-gitops'",
+		"the managed-cluster object-templates must not fall back to the default namespace when a custom one is configured")
 }
 
 func TestGenerateArgoCDPolicyYaml_IncludesDefaultAppProject(t *testing.T) {

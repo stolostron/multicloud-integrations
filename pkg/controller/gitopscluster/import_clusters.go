@@ -177,7 +177,7 @@ func (r *ReconcileGitOpsCluster) AddManagedClustersToArgo(
 
 	var returnErrs error
 	errorOccurred := false
-	argoNamespace := gitOpsCluster.Spec.ArgoServer.ArgoNamespace
+	argoNamespace := GetEffectiveArgoNamespace(gitOpsCluster)
 
 	nonAcmClusterSecrets, err := r.GetAllNonAcmManagedClusterSecretsInArgo(argoNamespace)
 	if err != nil {

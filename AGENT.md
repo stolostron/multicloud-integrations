@@ -1234,7 +1234,70 @@ explanation is the new pod simply hasn't started reconciling yet.
 The OCM work-agent can start a fresh addon agent pod while the pre-delete hook is still running, and that pod can re-install the operator the hook just deleted. Two mechanisms guard against it: the pause marker (honoured while it is owned by a live addon Deployment or newer than 15 minutes; an older marker is ignored so an interrupted cleanup cannot pause the addon forever) and a bounded re-sweep (`waitAndVerifyCleanup`) that keeps re-deleting recreated operator resources until the hook finishes.
 
 ### Custom ArgoCD Namespace
-`spec.argoServer.argoNamespace` overrides the namespace. `GetEffectiveArgoNamespace()` must be used for all operations (cert gen, CA propagation, service discovery).
+The ArgoCD/argocd-agent namespace — on the hub AND on every spoke it targets — is always wherever
+the `GitOpsCluster` CR itself is created (`gitOpsCluster.Namespace`). There is no separate field to
+set: `GetEffectiveArgoNamespace(gitOpsCluster)` returns `gitOpsCluster.Namespace` directly and must
+be used for all operations that target the ArgoCD instance (cert gen, CA propagation, service
+discovery, cluster secrets, Policy enforcement, etc.) instead of reading `gitOpsCluster.Namespace`
+inline — so there is a single call site to change if that ever needs to differ again.
+`spec.argoServer.argoNamespace` still exists on the CRD but is reserved for future use and is
+intentionally never read by `GetEffectiveArgoNamespace` — do not set it expecting it to pick a
+custom namespace; to use a custom namespace, create the `GitOpsCluster` CR itself in that
+namespace.
+
+**Upgrade compatibility via a one-time `legacy-argo-namespace` stamp**: a previous version of the
+controller DID honor `spec.argoServer.argoNamespace` as a real namespace override (for hub-side
+multi-tenancy — see commit `943d043` — and, briefly on this repo's history, for the spoke too). A
+`GitOpsCluster` left over from that version can have `argoNamespace` set to something other than
+its own `metadata.namespace`, and real workloads (ArgoCD instance, certs, cluster secrets) already
+depend on that value being honored — silently switching such a CR over to "always use the CR's own
+namespace" on upgrade would misdirect every namespace-dependent operation and break it.
+
+To avoid that, `reconcileGitOpsCluster` stamps the annotation
+`apps.open-cluster-management.io/legacy-argo-namespace` on every `GitOpsCluster`, exactly once, the
+very first time this controller version reconciles it (`ensureLegacyArgoNamespaceStamp`), **before**
+`initializeConditions` runs:
+- If the CR already had `status.conditions` set (i.e. it was already reconciled by some earlier
+  controller version) → stamped `"true"`. `GetEffectiveArgoNamespace` then keeps honoring
+  `spec.argoServer.argoNamespace` for this CR forever, exactly as before — the upgrade is fully
+  transparent to it.
+- If the CR had no conditions yet (a genuinely new CR, never reconciled before) → stamped `"false"`.
+  `GetEffectiveArgoNamespace` always resolves to the CR's own namespace for it, and
+  `spec.argoServer.argoNamespace` has no effect, by design, for every CR created from now on.
+
+Once stamped, the annotation's value is authoritative and is never re-derived or changed — this is
+what makes the classification stable. It has to be read from `status.conditions` in its pristine,
+pre-reconcile state: `initializeConditions` (which runs immediately after) populates `Unknown`
+conditions on every single reconcile, so checking "does it have conditions" *after* that point would
+make every CR, new or not, look pre-existing from its second reconcile onward. Stamping also cannot
+be done by just zeroing `spec.argoServer.argoNamespace` on the in-memory working copy as a shortcut:
+`DiscoverServerAddressAndPort` (`server_discovery.go`) later does a full, non-status `r.Update()` on
+that same object, which would silently persist the zeroed field back to the user's real CR spec.
+
+**Applies to the spoke too, not just the hub.** `GetEffectiveArgoNamespace(gitOpsCluster)` is the
+single source of truth propagated to BOTH sides for the argocd-agent principal/agent integration:
+`CreateAddOnDeploymentConfig` (`addon_management.go`) writes it into the `ARGOCD_NAMESPACE`
+`AddOnDeploymentConfig` variable the spoke's `gitopsaddon` agent reads (`getArgoCDNamespace()` in
+`gitopsaddon_install.go`, also used to create the namespace itself before the operator/Policy need
+it); `generateArgoCDPolicyYaml` (`argocd_policy.go`) enforces the ArgoCD CR and default AppProject
+on the managed cluster in that same namespace; `PropagateHubCA` (`propagate_hub_ca.go`) delivers
+the `argocd-agent-ca` secret into that same namespace on the spoke. **Constraint: hub and every
+spoke MUST use an identical namespace name** — since the namespace is always the `GitOpsCluster`
+CR's own namespace, this just means: create the CR in the namespace you want ArgoCD/argocd-agent to
+live in everywhere. The OLM/operator-only namespaces (`openshift-gitops-operator` on the spoke) are
+a separate, still-fixed concept — see "OLM Subscription Details" below — unaffected by this.
+
+**`CreateArgoCDAgentClusters` (agent-mode cluster secrets) and `AddManagedClustersToArgo`
+(traditional/basic-pull-model cluster secrets) also go through `GetEffectiveArgoNamespace()`**
+(`argocd_agent_clusters.go`, `import_clusters.go`) instead of reading the CR's namespace inline.
+`EnsureAddOnTemplate`'s `buildAddonManifests` call (`addon_template_management.go`) does the same
+for consistency. When adding any new code that needs "the ArgoCD namespace," always call
+`GetEffectiveArgoNamespace(gitOpsCluster)` — never read `gitOpsCluster.Namespace` or
+`gitOpsCluster.Spec.ArgoServer.ArgoNamespace` directly.
+
+A full copy-pasteable walkthrough (agent mode and basic pull model, both installed into a custom
+namespace end-to-end, plus the verification commands and common mistakes) lives in
+`docs/custom-argocd-namespace-agent-mode.md`.
 
 ### Image Pull Secret Chain (Non-OCP)
 Hub `multiclusterhub-operator-pull-secret` (in `multicluster-engine` + `open-cluster-management`) → `managedcluster-import-controller` bakes into `{cluster}-import` secret → klusterlet copies as `open-cluster-management-image-pull-credentials` into `open-cluster-management-agent` / the addon namespace and every `addon.open-cluster-management.io/namespace=true` namespace. The addon reads that secret and renders the **chart's own** `pullSecret` values: a Secret named `redhat-registry-pull-secret` in `openshift-gitops-operator` with data from the chain and the label `operator.argoproj.io/propagate-image-pull-secret: "true"`. On non-OCP the Red Hat operator then copies that secret into the ArgoCD namespace and reconciles it into every ArgoCD ServiceAccount's `imagePullSecrets` (argocd-operator's `reconcileImagePullSecrets`/`reconcileServiceAccounts`). Use that mechanism, not timed SA patching: with the 1.22 operator, ServiceAccount `imagePullSecrets` that are not derived from this labeled secret are reset on every ArgoCD reconcile, and the operator deletes an application-controller StatefulSet whose pod hits an invalid image. The addon still copies/patches as a fallback, but the labeled secret is what makes pulls reliable.
