@@ -38,6 +38,9 @@ var (
 )
 
 func TestCreateAddOnDeploymentConfig(t *testing.T) {
+	os.Setenv(ControllerImageEnvVar, "test-controller:v1")
+	defer os.Unsetenv(ControllerImageEnvVar)
+
 	scheme := runtime.NewScheme()
 	err := addonv1alpha1.AddToScheme(scheme)
 	require.NoError(t, err)
@@ -104,6 +107,12 @@ func TestCreateAddOnDeploymentConfig(t *testing.T) {
 					"ARGOCD_AGENT_SERVER_PORT":    "443",
 					"ARGOCD_AGENT_MODE":           "managed",
 					"ARGOCD_NAMESPACE":            utils.GitOpsNamespace,
+					// CONTROLLER_IMAGE is the {{CONTROLLER_IMAGE}} placeholder's value for both
+					// the gitops-addon Deployment and the pre-delete cleanup Job, so this
+					// per-cluster ADC value (not the OCM registry-mirroring decorator, which
+					// never patches Job images) is what makes registry mirroring work for the
+					// cleanup Job too.
+					utils.EnvControllerImage: "test-controller:v1",
 				}
 
 				varMap := make(map[string]string)

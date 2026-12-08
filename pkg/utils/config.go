@@ -55,6 +55,17 @@ const (
 	EnvArgoCDAgentServerAddress = "ARGOCD_AGENT_SERVER_ADDRESS"
 	EnvArgoCDAgentServerPort    = "ARGOCD_AGENT_SERVER_PORT"
 	EnvArgoCDAgentMode          = "ARGOCD_AGENT_MODE"
+
+	// EnvControllerImage is the AddOnDeploymentConfig customizedVariable name used as the
+	// {{CONTROLLER_IMAGE}} template placeholder for the gitops-addon Deployment AND the
+	// pre-delete cleanup Job's container image. Routing the controller's own image through this
+	// per-cluster ADC variable (instead of hardcoding it into the AddOnTemplate manifests)
+	// ensures both manifests resolve to the identical value and both benefit from this
+	// controller's own registry-mirroring (imageregistry_controller.go), which rewrites
+	// customizedVariable values generically by their content, not their name. Relying instead on
+	// the OCM addon-framework's built-in registry-mirroring decorator would leave the Job
+	// unmirrored: that decorator only patches Deployment/DaemonSet container images, never Job.
+	EnvControllerImage = "CONTROLLER_IMAGE"
 )
 
 // The operator image list is generated from the chart values; `make build` refreshes it and

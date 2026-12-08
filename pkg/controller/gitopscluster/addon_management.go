@@ -17,6 +17,7 @@ package gitopscluster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 
 	k8errors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,11 +48,22 @@ func (r *ReconcileGitOpsCluster) CreateAddOnDeploymentConfig(gitOpsCluster *gito
 
 	namespace := managedCluster.Name
 
+	// Resolve the controller's own image up front so CreateAddOnDeploymentConfig fails the same
+	// way EnsureAddOnTemplate does when it cannot be determined, rather than writing an empty
+	// CONTROLLER_IMAGE value that would leave the gitops-addon Deployment/Job unable to start.
+	controllerImage, err := r.getControllerImage()
+	if err != nil {
+		klog.Errorf("Failed to get controller image: %v", err)
+		return fmt.Errorf("cannot create AddOnDeploymentConfig: %w", err)
+	}
+	controllerImage = resolveControllerImageForCluster(controllerImage, managedCluster)
+
 	// Define variables managed by GitOpsCluster controller
 	// Start with ARGOCD_AGENT_ENABLED default, then ExtractVariablesFromGitOpsCluster
 	// will populate all other variables from hub environment and GitOpsCluster spec
 	managedVariables := map[string]string{
 		utils.EnvArgoCDAgentEnabled: "false", // Default value
+		utils.EnvControllerImage:    controllerImage,
 	}
 
 	// ARGOCD_NAMESPACE tells the gitopsaddon agent which namespace to install ArgoCD into ON
@@ -71,7 +83,7 @@ func (r *ReconcileGitOpsCluster) CreateAddOnDeploymentConfig(gitOpsCluster *gito
 
 	// Check if AddOnDeploymentConfig already exists
 	existing := &addonv1alpha1.AddOnDeploymentConfig{}
-	err := r.Get(context.Background(), types.NamespacedName{
+	err = r.Get(context.Background(), types.NamespacedName{
 		Name:      "gitops-addon-config",
 		Namespace: namespace,
 	}, existing)

@@ -72,6 +72,65 @@ func TestStaticAddonTemplateCoversSpokeEnvVars(t *testing.T) {
 	}
 }
 
+// TestStaticAddonTemplateUsesControllerImagePlaceholder is the regression test for ACM-52576 in
+// the default (non-ArgoCD-agent) install path: the static template's Deployment AND pre-delete
+// cleanup Job must both reference the {{CONTROLLER_IMAGE}} AddOnDeploymentConfig placeholder
+// rather than a hardcoded image. A literal image here cannot be mirrored for the Job by OCM's
+// addon-framework (it only decorates Deployment/DaemonSet container images from the
+// open-cluster-management.io/image-registries annotation, never a Job's), which is exactly how
+// the pre-delete cleanup Job ended up pulling an unmirrored, production-only image and entering
+// ImagePullBackOff.
+func TestStaticAddonTemplateUsesControllerImagePlaceholder(t *testing.T) {
+	data, err := os.ReadFile("addonTemplates/addonTemplates.yaml")
+	if err != nil {
+		t.Fatalf("read static addon template: %v", err)
+	}
+
+	var template struct {
+		Spec struct {
+			AgentSpec struct {
+				Workload struct {
+					Manifests []map[string]interface{} `json:"manifests"`
+				} `json:"workload"`
+			} `json:"agentSpec"`
+		} `json:"spec"`
+	}
+	if err := k8syaml.Unmarshal(data, &template); err != nil {
+		t.Fatalf("parse static addon template: %v", err)
+	}
+
+	foundKinds := map[string]bool{}
+	for _, manifest := range template.Spec.AgentSpec.Workload.Manifests {
+		kind, _ := manifest["kind"].(string)
+		if kind != "Deployment" && kind != "Job" {
+			continue
+		}
+
+		containers, _, _ := unstructured.NestedSlice(manifest, "spec", "template", "spec", "containers")
+		if len(containers) == 0 {
+			t.Errorf("%s manifest has no containers", kind)
+			continue
+		}
+		containerMap, ok := containers[0].(map[string]interface{})
+		if !ok {
+			t.Errorf("%s manifest's first container is not a map", kind)
+			continue
+		}
+		image, _ := containerMap["image"].(string)
+
+		foundKinds[kind] = true
+		if image != "{{CONTROLLER_IMAGE}}" {
+			t.Errorf("%s container image = %q, want %q", kind, image, "{{CONTROLLER_IMAGE}}")
+		}
+	}
+
+	for _, kind := range []string{"Deployment", "Job"} {
+		if !foundKinds[kind] {
+			t.Errorf("static addon template missing expected %s manifest", kind)
+		}
+	}
+}
+
 // collectDeploymentPlaceholders records the placeholder env vars of a Deployment manifest.
 func collectDeploymentPlaceholders(manifest map[string]interface{}, placeholders map[string]string) {
 	if manifest["kind"] != "Deployment" {
