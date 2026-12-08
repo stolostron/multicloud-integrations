@@ -161,19 +161,21 @@ func (r *ReconcileGitOpsCluster) EnsureAddOnTemplate(gitOpsCluster *gitopscluste
 
 	argoNamespace := GetEffectiveArgoNamespace(gitOpsCluster)
 
-	// Check if AddOnTemplate already exists. Compare the two genuinely mutable inputs (the
-	// controller image and the CA namespace) plus the rendered manifests themselves, decoded and
-	// compared semantically. An unconditional Update() here bumps the AddOnTemplate's generation
-	// every reconcile, which makes the OCM addon framework re-render and roll every managed
-	// cluster's gitops-addon ManifestWork/Deployment (same class of bug already fixed for
-	// AddOnDeploymentConfig via customizedVariablesEqual in addon_management.go) - so only a real
-	// content difference may trigger the update.
+	// Check if AddOnTemplate already exists. Compare the genuinely mutable CA namespace plus the
+	// rendered manifests themselves, decoded and compared semantically. An unconditional Update()
+	// here bumps the AddOnTemplate's generation every reconcile, which makes the OCM addon
+	// framework re-render and roll every managed cluster's gitops-addon ManifestWork/Deployment
+	// (same class of bug already fixed for AddOnDeploymentConfig via customizedVariablesEqual in
+	// addon_management.go) - so only a real content difference may trigger the update. The
+	// controller image is intentionally excluded from this comparison: the manifests only ever
+	// contain the literal {{CONTROLLER_IMAGE}} placeholder, so image drift is tracked separately
+	// via the AddOnDeploymentConfig (see CreateAddOnDeploymentConfig).
 	desiredManifests := buildAddonManifests(argoNamespace, addonImage)
 
 	existingTemplate := &addonv1alpha1.AddOnTemplate{}
 	err = r.Get(context.Background(), types.NamespacedName{Name: templateName}, existingTemplate)
 	if err == nil {
-		if !addOnTemplateNeedsUpdate(existingTemplate, addonImage, argoNamespace, desiredManifests) {
+		if !addOnTemplateNeedsUpdate(existingTemplate, argoNamespace, desiredManifests) {
 			klog.V(2).Infof("AddOnTemplate %s is up to date, skipping update", templateName)
 			return nil
 		}
@@ -232,24 +234,23 @@ func (r *ReconcileGitOpsCluster) EnsureAddOnTemplate(gitOpsCluster *gitopscluste
 }
 
 // addOnTemplateNeedsUpdate reports whether the existing AddOnTemplate differs from the desired
-// image/argoNamespace/manifests. The manifests are compared semantically (decoded JSON, not raw
-// bytes), so etcd round-trips and map ordering cannot cause false positives - while a controller
-// upgrade that only changes the rendered manifests (for example a new env var, with the same
-// image tag) is still detected. Any decode failure is treated as "needs update" (fail open) so a
-// parse error can never silently freeze the template.
+// argoNamespace/manifests. The manifests are compared semantically (decoded JSON, not raw bytes),
+// so etcd round-trips and map ordering cannot cause false positives - while a controller upgrade
+// that only changes the rendered manifests (for example a new env var) is still detected. The
+// controller image itself is no longer part of this comparison: the Deployment/Job manifests only
+// ever contain the literal {{CONTROLLER_IMAGE}} placeholder (see buildDeploymentManifest), so the
+// rendered manifest content is image-independent and image drift is tracked separately, via
+// CreateAddOnDeploymentConfig's customizedVariablesEqual in addon_management.go. Any decode
+// failure is treated as "needs update" (fail open) so a parse error can never silently freeze the
+// template.
 func addOnTemplateNeedsUpdate(
 	existing *addonv1alpha1.AddOnTemplate,
-	wantImage, wantArgoNamespace string,
+	wantArgoNamespace string,
 	wantManifests []workv1.Manifest,
 ) bool {
 	if len(existing.Spec.Registration) == 0 ||
 		existing.Spec.Registration[0].CustomSigner == nil ||
 		existing.Spec.Registration[0].CustomSigner.SigningCA.Namespace != wantArgoNamespace {
-		return true
-	}
-
-	currentImage, ok := extractDeploymentImage(existing.Spec.AgentSpec.Workload.Manifests)
-	if !ok || currentImage != wantImage {
 		return true
 	}
 
@@ -276,33 +277,6 @@ func manifestsEqual(current, desired []workv1.Manifest) bool {
 	}
 
 	return true
-}
-
-// extractDeploymentImage finds the gitops-addon Deployment manifest among the AddOnTemplate's
-// manifests and returns its first container's image. Only decodes the handful of fields it
-// needs, rather than fully unmarshaling every manifest into a typed Deployment.
-func extractDeploymentImage(manifests []workv1.Manifest) (string, bool) {
-	for _, m := range manifests {
-		var probe struct {
-			Kind string `json:"kind"`
-			Spec struct {
-				Template struct {
-					Spec struct {
-						Containers []struct {
-							Image string `json:"image"`
-						} `json:"containers"`
-					} `json:"spec"`
-				} `json:"template"`
-			} `json:"spec"`
-		}
-		if err := json.Unmarshal(m.Raw, &probe); err != nil {
-			continue
-		}
-		if probe.Kind == "Deployment" && len(probe.Spec.Template.Spec.Containers) > 0 {
-			return probe.Spec.Template.Spec.Containers[0].Image, true
-		}
-	}
-	return "", false
 }
 
 // buildAddonManifests builds the manifest list for the AddOnTemplate (argocd-agent without OLM)
@@ -409,7 +383,10 @@ func buildCleanupClusterRoleBindingManifest(namespace string) workv1.Manifest {
 	})
 }
 
-// buildCleanupJobManifest creates the cleanup job manifest - consistent across all templates
+// buildCleanupJobManifest creates the cleanup job manifest - consistent across all templates.
+// The container image is a {{CONTROLLER_IMAGE}} placeholder (see buildDeploymentManifest for why),
+// resolved by the OCM addon framework from the AddOnDeploymentConfig. addonImage is still used
+// here to pick the correct ImagePullPolicy.
 func buildCleanupJobManifest(addonImage, namespace string) workv1.Manifest {
 	return newManifestWithoutStatus(&batchv1.Job{
 		TypeMeta: metav1.TypeMeta{
@@ -447,7 +424,7 @@ func buildCleanupJobManifest(addonImage, namespace string) workv1.Manifest {
 					Containers: []corev1.Container{
 						{
 							Name:            "cleanup",
-							Image:           addonImage,
+							Image:           fmt.Sprintf("{{%s}}", utils.EnvControllerImage),
 							ImagePullPolicy: imagePullPolicyForImage(addonImage),
 							Command:         []string{"/usr/local/bin/gitopsaddon"},
 							Args:            []string{"-cleanup"},
@@ -595,7 +572,19 @@ func buildClusterRoleBindingManifest(namespace string) workv1.Manifest {
 	})
 }
 
-// buildDeploymentManifest creates the deployment manifest for the gitops-addon
+// buildDeploymentManifest creates the deployment manifest for the gitops-addon.
+//
+// The container image is a {{CONTROLLER_IMAGE}} placeholder rather than the literal addonImage
+// string, resolved per-managed-cluster by the OCM addon framework from the "gitops-addon-config"
+// AddOnDeploymentConfig (see CreateAddOnDeploymentConfig). The identical placeholder is used in
+// buildCleanupJobManifest's pre-delete Job so both manifests always resolve to the same image and
+// both benefit equally from this controller's own image-registry mirroring
+// (imageregistry_controller.go), which rewrites AddOnDeploymentConfig customizedVariable values
+// directly. The OCM addon-framework's own registry-mirroring decorator (driven by the
+// ManagedCluster "open-cluster-management.io/image-registries" annotation) cannot be relied on
+// for this: it only patches Deployment/DaemonSet container images, never a Job's - so a hardcoded
+// image here would leave the cleanup Job permanently unmirrored even though the Deployment
+// resolves correctly.
 func buildDeploymentManifest(addonImage, namespace string) workv1.Manifest {
 	return newManifestWithoutStatus(&appsv1.Deployment{
 		TypeMeta: metav1.TypeMeta{
@@ -628,7 +617,7 @@ func buildDeploymentManifest(addonImage, namespace string) workv1.Manifest {
 					Containers: []corev1.Container{
 						{
 							Name:            "gitops-addon",
-							Image:           addonImage,
+							Image:           fmt.Sprintf("{{%s}}", utils.EnvControllerImage),
 							ImagePullPolicy: imagePullPolicyForImage(addonImage),
 							Command:         []string{"/usr/local/bin/gitopsaddon"},
 							Env:             buildAddonEnvVars(),

@@ -31,6 +31,7 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog"
 	addonv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
+	spokeclusterv1 "open-cluster-management.io/api/cluster/v1"
 	clusterv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	"open-cluster-management.io/multicloud-integrations/pkg/utils"
 
@@ -87,7 +88,81 @@ const (
 	addonDeploymentConfigResource = "addondeploymentconfigs"
 
 	placementDecisionClusterLabel = "cluster.open-cluster-management.io/placement"
+
+	// imageRegistriesAnnotationKey is the standard OCM annotation (clusterv1.
+	// ClusterImageRegistriesAnnotationKey) a ManagedCluster carries to declare its own
+	// registry-mirroring map - independent of, and unrelated to, the ManagedClusterImageRegistry
+	// CRD mechanism the rest of this file implements. OCM's addon-framework already honors this
+	// annotation automatically for any Deployment/DaemonSet container image in a rendered
+	// ManifestWork, but never for a Job - so the gitops-addon pre-delete cleanup Job (built as a
+	// Job, see buildCleanupJobManifest) would never get mirrored by that mechanism even though the
+	// regular Deployment would. resolveControllerImageForCluster below resolves the mirror before
+	// the {{CONTROLLER_IMAGE}} AddOnDeploymentConfig variable is even written, so the Job and the
+	// Deployment both end up with the identical, already-mirrored value.
+	imageRegistriesAnnotationKey = "open-cluster-management.io/image-registries"
 )
+
+// imageRegistryMirrorEntry mirrors the shape of addonv1alpha1.ImageMirror ({"source":
+// "...", "mirror": "..."}), the JSON element type OCM's addon-framework expects inside the
+// imageRegistriesAnnotationKey annotation's "registries" array. A local copy is used instead of
+// importing open-cluster-management.io/addon-framework, which this repo does not otherwise depend
+// on, purely for this one struct shape.
+type imageRegistryMirrorEntry struct {
+	Source string `json:"source"`
+	Mirror string `json:"mirror"`
+}
+
+// resolveControllerImageForCluster rewrites controllerImage's registry prefix per
+// managedCluster's imageRegistriesAnnotationKey annotation, if present. The matching/precedence
+// rules replicate OCM addon-framework's addonfactory.OverrideImage exactly (last matching entry
+// wins; a Source that is a prefix of the image counts as a match), so a cluster that also relies
+// on OCM's own Deployment-image decoration gets the identical result for both the Deployment and
+// the pre-delete cleanup Job.
+func resolveControllerImageForCluster(controllerImage string, managedCluster *spokeclusterv1.ManagedCluster) string {
+	raw := managedCluster.GetAnnotations()[imageRegistriesAnnotationKey]
+	if raw == "" {
+		return controllerImage
+	}
+
+	var parsed struct {
+		Registries []imageRegistryMirrorEntry `json:"registries"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		klog.Warningf("failed to parse %s annotation on ManagedCluster %s: %v",
+			imageRegistriesAnnotationKey, managedCluster.Name, err)
+		return controllerImage
+	}
+
+	result := controllerImage
+	for _, reg := range parsed.Registries {
+		if overridden := overrideImageWithMirror(reg.Source, reg.Mirror, controllerImage); overridden != controllerImage {
+			result = overridden
+		}
+	}
+	return result
+}
+
+// overrideImageWithMirror replicates open-cluster-management.io/addon-framework's
+// addonfactory.overrideImageDirectly line for line.
+func overrideImageWithMirror(source, mirror, image string) string {
+	source = strings.TrimSuffix(source, "/")
+	mirror = strings.TrimSuffix(mirror, "/")
+	segments := strings.Split(image, "/")
+	tag := segments[len(segments)-1]
+
+	if source == "" {
+		if mirror == "" {
+			return tag
+		}
+		return fmt.Sprintf("%s/%s", mirror, tag)
+	}
+
+	if !strings.HasPrefix(image, source) {
+		return image
+	}
+
+	return mirror + strings.TrimPrefix(image, source)
+}
 
 // ReconcileImageRegistry reconciles a ManagedClusterImageRegistry object that has opted
 // into gitops-addon image mirroring via the gitopsAddonImageMirroringAnnotation.

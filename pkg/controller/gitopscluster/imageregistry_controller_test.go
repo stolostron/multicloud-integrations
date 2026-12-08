@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	addonv1alpha1 "open-cluster-management.io/api/addon/v1alpha1"
+	spokeclusterv1 "open-cluster-management.io/api/cluster/v1"
 	clusterv1beta1 "open-cluster-management.io/api/cluster/v1beta1"
 	utils "open-cluster-management.io/multicloud-integrations/pkg/utils"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -679,4 +680,64 @@ func TestImageRegistryPlacementDecisionMapper_SkipsUnannotated(t *testing.T) {
 	requests := mapper.Map(context.TODO(), pd)
 	require.Len(t, requests, 1)
 	assert.Equal(t, "opted-in", requests[0].Name)
+}
+
+// TestResolveControllerImageForCluster_StandardAnnotation is the regression test for the
+// reported bug: an EKS ManagedCluster configured with the standard
+// "open-cluster-management.io/image-registries" annotation (not the ManagedClusterImageRegistry
+// CRD) got the correct mirrored image for the gitops-addon Deployment - because OCM's
+// addon-framework decorates Deployment container images automatically from that annotation - but
+// the pre-delete cleanup Job (a batchv1.Job, never decorated by that mechanism) silently kept the
+// un-mirrored, production-only image reference and entered ImagePullBackOff. CreateAddOnDeploymentConfig
+// must resolve this annotation itself so the {{CONTROLLER_IMAGE}} value used by the Job (and the
+// Deployment) is already mirrored before OCM ever renders either manifest.
+func TestResolveControllerImageForCluster_StandardAnnotation(t *testing.T) {
+	image := "registry.redhat.io/rhacm2/multicloud-integrations-rhel9@sha256:ec7e0000000000000000000000000000000000000000000000000000000000"
+
+	t.Run("mirrors a matching source registry", func(t *testing.T) {
+		managedCluster := &spokeclusterv1.ManagedCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "eks-cluster",
+				Annotations: map[string]string{
+					imageRegistriesAnnotationKey: `{"registries":[` +
+						`{"mirror":"registry.stage.redhat.io/rhacm2","source":"registry.redhat.io/rhacm2"},` +
+						`{"mirror":"registry.stage.redhat.io/multicluster-engine","source":"registry.redhat.io/multicluster-engine"}` +
+						`]}`,
+				},
+			},
+		}
+
+		got := resolveControllerImageForCluster(image, managedCluster)
+		want := "registry.stage.redhat.io/rhacm2/multicloud-integrations-rhel9@sha256:ec7e0000000000000000000000000000000000000000000000000000000000"
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("no annotation leaves image unchanged", func(t *testing.T) {
+		managedCluster := &spokeclusterv1.ManagedCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "no-annotation-cluster"},
+		}
+		assert.Equal(t, image, resolveControllerImageForCluster(image, managedCluster))
+	})
+
+	t.Run("non-matching source leaves image unchanged", func(t *testing.T) {
+		managedCluster := &spokeclusterv1.ManagedCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "other-cluster",
+				Annotations: map[string]string{
+					imageRegistriesAnnotationKey: `{"registries":[{"mirror":"quay.io/mirror","source":"quay.io/other"}]}`,
+				},
+			},
+		}
+		assert.Equal(t, image, resolveControllerImageForCluster(image, managedCluster))
+	})
+
+	t.Run("malformed annotation fails open to the unmirrored image", func(t *testing.T) {
+		managedCluster := &spokeclusterv1.ManagedCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "broken-annotation-cluster",
+				Annotations: map[string]string{imageRegistriesAnnotationKey: "not-json"},
+			},
+		}
+		assert.Equal(t, image, resolveControllerImageForCluster(image, managedCluster))
+	})
 }

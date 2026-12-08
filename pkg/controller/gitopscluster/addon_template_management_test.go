@@ -747,40 +747,10 @@ func TestBuildAddonEnvVarsDeterministicOrder(t *testing.T) {
 // TestExtractDeploymentImage covers the targeted-decode helper used by addOnTemplateNeedsUpdate:
 // finding the Deployment manifest among a mixed list and pulling its container image, without
 // needing to fully unmarshal every manifest into a typed object.
-func TestExtractDeploymentImage(t *testing.T) {
-	manifests := buildAddonManifests("test-ns", "quay.io/example/addon:v1")
-
-	image, ok := extractDeploymentImage(manifests)
-	if !ok {
-		t.Fatal("extractDeploymentImage() ok = false, want true")
-	}
-	if image != "quay.io/example/addon:v1" {
-		t.Errorf("extractDeploymentImage() = %q, want %q", image, "quay.io/example/addon:v1")
-	}
-
-	t.Run("no deployment present", func(t *testing.T) {
-		_, ok := extractDeploymentImage(nil)
-		if ok {
-			t.Error("extractDeploymentImage(nil) ok = true, want false")
-		}
-	})
-
-	t.Run("malformed manifest is skipped, not fatal", func(t *testing.T) {
-		manifests := buildAddonManifests("test-ns", "quay.io/example/addon:v2")
-		// Corrupt the first manifest's raw JSON; extractDeploymentImage must skip it and keep
-		// looking rather than erroring out.
-		manifests[0].Raw = []byte("not-json")
-		image, ok := extractDeploymentImage(manifests)
-		if !ok || image != "quay.io/example/addon:v2" {
-			t.Errorf("extractDeploymentImage() with one malformed manifest = (%q, %v), want (%q, true)",
-				image, ok, "quay.io/example/addon:v2")
-		}
-	})
-}
-
 // TestAddOnTemplateNeedsUpdate covers the comparison that replaced the previous unconditional
-// Update(): the addon image, the CA/argoNamespace, and the rendered manifest list (compared
-// semantically, so a code upgrade with an unchanged image tag is still applied).
+// Update(): the CA/argoNamespace and the rendered manifest list (compared semantically, so a code
+// upgrade that changes the rendered manifests is still applied). The controller image is
+// deliberately not part of this comparison - see addOnTemplateNeedsUpdate's doc comment.
 func TestAddOnTemplateNeedsUpdate(t *testing.T) {
 	const argoNamespace = "openshift-gitops"
 	wantV1 := buildAddonManifests(argoNamespace, "quay.io/example/addon:v1")
@@ -806,21 +776,24 @@ func TestAddOnTemplateNeedsUpdate(t *testing.T) {
 
 	t.Run("identical inputs need no update", func(t *testing.T) {
 		existing := buildExisting("quay.io/example/addon:v1", "openshift-gitops")
-		if addOnTemplateNeedsUpdate(existing, "quay.io/example/addon:v1", argoNamespace, wantV1) {
+		if addOnTemplateNeedsUpdate(existing, argoNamespace, wantV1) {
 			t.Error("addOnTemplateNeedsUpdate() = true for identical inputs, want false")
 		}
 	})
 
-	t.Run("image change needs update", func(t *testing.T) {
+	t.Run("image change alone needs no update", func(t *testing.T) {
+		// The controller image is no longer embedded in the AddOnTemplate manifests (only the
+		// {{CONTROLLER_IMAGE}} placeholder is), so a different addonImage used to build the
+		// desired manifests must not by itself be treated as a content change.
 		existing := buildExisting("quay.io/example/addon:v1", "openshift-gitops")
-		if !addOnTemplateNeedsUpdate(existing, "quay.io/example/addon:v2", argoNamespace, wantV2) {
-			t.Error("addOnTemplateNeedsUpdate() = false after image change, want true")
+		if addOnTemplateNeedsUpdate(existing, argoNamespace, wantV2) {
+			t.Error("addOnTemplateNeedsUpdate() = true after only the controller image changed, want false (image-independent)")
 		}
 	})
 
 	t.Run("argoNamespace change needs update", func(t *testing.T) {
 		existing := buildExisting("quay.io/example/addon:v1", "openshift-gitops")
-		if !addOnTemplateNeedsUpdate(existing, "quay.io/example/addon:v1", "custom-argocd-ns", wantV1) {
+		if !addOnTemplateNeedsUpdate(existing, "custom-argocd-ns", wantV1) {
 			t.Error("addOnTemplateNeedsUpdate() = false after argoNamespace change, want true")
 		}
 	})
@@ -833,7 +806,7 @@ func TestAddOnTemplateNeedsUpdate(t *testing.T) {
 				},
 			},
 		}
-		if !addOnTemplateNeedsUpdate(existing, "quay.io/example/addon:v1", argoNamespace, wantV1) {
+		if !addOnTemplateNeedsUpdate(existing, argoNamespace, wantV1) {
 			t.Error("addOnTemplateNeedsUpdate() = false with no Registration, want true (fail open)")
 		}
 	})
@@ -871,7 +844,7 @@ func TestAddOnTemplateNeedsUpdate(t *testing.T) {
 		}
 		existing.Spec.AgentSpec.Workload.Manifests[index].Raw = mutated
 
-		if !addOnTemplateNeedsUpdate(existing, "quay.io/example/addon:v1", argoNamespace, wantV1) {
+		if !addOnTemplateNeedsUpdate(existing, argoNamespace, wantV1) {
 			t.Error("addOnTemplateNeedsUpdate() = false after a manifest change, want true")
 		}
 	})
@@ -879,7 +852,7 @@ func TestAddOnTemplateNeedsUpdate(t *testing.T) {
 	t.Run("undecodable manifests fail open to needs-update", func(t *testing.T) {
 		existing := buildExisting("quay.io/example/addon:v1", "openshift-gitops")
 		existing.Spec.AgentSpec.Workload.Manifests = nil
-		if !addOnTemplateNeedsUpdate(existing, "quay.io/example/addon:v1", argoNamespace, wantV1) {
+		if !addOnTemplateNeedsUpdate(existing, argoNamespace, wantV1) {
 			t.Error("addOnTemplateNeedsUpdate() = false with no manifests, want true (fail open)")
 		}
 	})
@@ -936,20 +909,33 @@ func TestEnsureAddOnTemplateSkipsNoOpUpdate(t *testing.T) {
 			afterCreate.Generation, afterNoOps.Generation)
 	}
 
-	// Now change the controller image - this time an update MUST happen.
+	// Changing the controller image env var alone must NOT trigger an AddOnTemplate update: the
+	// Deployment/Job manifests only ever contain the literal {{CONTROLLER_IMAGE}} placeholder
+	// (resolved per-cluster from the AddOnDeploymentConfig, not embedded in the AddOnTemplate), so
+	// two image values that produce the same ImagePullPolicy render byte-identical manifests.
 	os.Setenv(ControllerImageEnvVar, "test-controller:v2")
 	if err := r.EnsureAddOnTemplate(gitOpsCluster); err != nil {
-		t.Fatalf("EnsureAddOnTemplate() after image change error = %v", err)
+		t.Fatalf("EnsureAddOnTemplate() after image env change error = %v", err)
 	}
 	afterImageChange := &addonv1alpha1.AddOnTemplate{}
 	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: templateName}, afterImageChange); err != nil {
-		t.Fatalf("failed to get AddOnTemplate after image change: %v", err)
+		t.Fatalf("failed to get AddOnTemplate after image env change: %v", err)
 	}
-	if afterImageChange.ResourceVersion == afterNoOps.ResourceVersion {
-		t.Error("resourceVersion did not change after a real image change - Update() should have been called")
+	if afterImageChange.ResourceVersion != afterNoOps.ResourceVersion {
+		t.Error("resourceVersion changed after only the controller image env var changed - the AddOnTemplate must be image-independent")
 	}
-	newImage, ok := extractDeploymentImage(afterImageChange.Spec.AgentSpec.Workload.Manifests)
-	if !ok || newImage != "test-controller:v2" {
-		t.Errorf("deployment image after update = (%q, %v), want (%q, true)", newImage, ok, "test-controller:v2")
+
+	// A change that actually affects the rendered manifest (image pull policy flips to
+	// PullAlways for a ":latest" tag) must still trigger a real update.
+	os.Setenv(ControllerImageEnvVar, "test-controller:latest")
+	if err := r.EnsureAddOnTemplate(gitOpsCluster); err != nil {
+		t.Fatalf("EnsureAddOnTemplate() after pull-policy-affecting change error = %v", err)
+	}
+	afterPullPolicyChange := &addonv1alpha1.AddOnTemplate{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: templateName}, afterPullPolicyChange); err != nil {
+		t.Fatalf("failed to get AddOnTemplate after pull-policy-affecting change: %v", err)
+	}
+	if afterPullPolicyChange.ResourceVersion == afterImageChange.ResourceVersion {
+		t.Error("resourceVersion did not change after a real manifest change (pull policy) - Update() should have been called")
 	}
 }
