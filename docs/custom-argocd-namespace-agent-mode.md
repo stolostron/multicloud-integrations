@@ -14,12 +14,10 @@ instance (agent) in a namespace **other than** the default `openshift-gitops`.
   exists on the CRD but is reserved for future use and is never read for this purpose —
   `GetEffectiveArgoNamespace(gitOpsCluster)` always returns `gitOpsCluster.Namespace` directly. To
   put ArgoCD/argocd-agent in a custom namespace, create the `GitOpsCluster` CR itself in that
-  namespace; there is nothing else to *decide*.
-  **However, the CRD still marks `argoServer.argoNamespace` as a required string field** (it predates
-  this change and hasn't been relaxed), so `kubectl apply`/`kubectl create` will reject a
-  `GitOpsCluster` that omits it with `spec.argoServer.argoNamespace: Required value`. You must still
-  set it to *some* non-empty string — set it to the same value as the CR's own `metadata.namespace`
-  to avoid confusion, even though the controller ignores whatever you put there.
+  namespace; there is nothing else to *decide*. `argoServer.argoNamespace` is an optional field
+  (`+optional`/`omitempty`) — you can leave it unset entirely; setting it to the same value as the
+  CR's own `metadata.namespace` is purely for a human reader's clarity, since the controller ignores
+  whatever you put there either way.
 
 ## The one hard constraint
 
@@ -42,14 +40,29 @@ full code-level detail, the visible symptom you'd hit first, and why it's unavoi
 bug you can configure
 around.
 
+**Known issue — create exactly one `GitOpsCluster` CR per namespace.** This is separate from the
+disjoint-managed-cluster-sets rule above and applies even when two `GitOpsCluster` CRs target
+completely disjoint clusters. The default Policy-based delivery path (`generateArgoCDPolicyYaml`)
+hardcodes the `ArgoCD` CR's own `metadata.name` to `acm-openshift-gitops` — only its `namespace` is
+templated, from `GetEffectiveArgoNamespace`. Two `GitOpsCluster` CRs that share a namespace therefore
+each generate their own Policy (`<name1>-argocd-policy`, `<name2>-argocd-policy`, both
+`remediationAction: enforce`), but both Policies target the *exact same* `ArgoCD` CR identity — same
+name, same namespace. If the two `GitOpsCluster`s' `gitopsAddon.argoCDAgent` configs differ at all,
+the Policies fight over that one object's spec, flapping between `Compliant`/`NonCompliant`
+indefinitely. Even with identical configs it's fragile: deleting either `GitOpsCluster` deletes only
+its own Policy (`pruneObjectBehavior: None` orphans the `ArgoCD` CR rather than deleting it), silently
+leaving the surviving Policy as sole owner of an object it never fully described by itself. Every demo
+below creates exactly one `GitOpsCluster` CR per namespace — stick to that pattern; if you need more
+than one, give each its own namespace (see "Demo 2" below).
+
 ## How the namespace is chosen
 
 There is exactly one way to pick a custom namespace, for every mode (agent and basic pull model
 alike): **create the `GitOpsCluster` CR itself in that namespace.**
 `GetEffectiveArgoNamespace(gitOpsCluster)` always resolves to `gitOpsCluster.Namespace` — there is
-no field to set to override or duplicate it *functionally*. You still have to populate
-`spec.argoServer.argoNamespace` with a non-empty string for the CRD's own required-field validation
-to pass — just set it to the same value as the namespace, it has no effect either way.
+no field to set to override or duplicate it *functionally*. `spec.argoServer.argoNamespace` is
+optional and can be left unset; this guide sets it to the same value as the namespace purely for
+clarity, since it has no effect either way.
 
 This demo uses `my-gitops` as the example namespace everywhere below — substitute your own name,
 but use the **same** value every place `my-gitops` appears in this guide (including the
@@ -58,7 +71,7 @@ but use the **same** value every place `my-gitops` appears in this guide (includ
 
 ## Demo 1: agent mode in a custom namespace
 
-This follows the same overall sequence as "Agent Mode Setup Order" in CLAUDE.md — the only
+This follows the same overall sequence as "Agent Mode Setup Order" in AGENT.md — the only
 difference is every `openshift-gitops` reference becomes `my-gitops`, including the namespace the
 hub's own ArgoCD instance, the `GitOpsCluster` CR, the `Placement`/`ManagedClusterSetBinding`, and
 the `AppProject` all live in.
@@ -123,6 +136,19 @@ either.** The safe path is to leave it running untouched and add a second, fully
   relocation steps and the caveats around orphaned `Policy`/`PlacementBinding` objects.
 
 ### 1. Create the hub ArgoCD CR as principal, in the custom namespace
+
+**First, create the `ArgoCD` CR itself in `my-gitops` — the `patch` below only works once it
+exists.** The safest way to do this is to clone the existing default instance's spec rather than
+write one from scratch, so the new instance starts with the same operator defaults
+(`Prerequisites` above already told you not to touch the original):
+
+```bash
+kubectl get argocd openshift-gitops -n openshift-gitops -o json \
+  | jq 'del(.metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .metadata.generation, .metadata.selfLink, .metadata.managedFields, .metadata.ownerReferences, .status) | .metadata.namespace = "my-gitops"' \
+  | kubectl apply -f -
+```
+
+Now patch it to enable the controller and turn it into the argocd-agent principal:
 
 ```bash
 kubectl patch argocd openshift-gitops -n my-gitops --type=merge -p '{
@@ -251,7 +277,7 @@ metadata:
 spec:
   argoServer:
     cluster: local-cluster
-    argoNamespace: my-gitops  # required by the CRD, but ignored
+    argoNamespace: my-gitops  # optional field, ignored by the controller
   placementRef:
     kind: Placement
     apiVersion: cluster.open-cluster-management.io/v1beta1
@@ -264,7 +290,7 @@ spec:
 EOF
 ```
 
-`argoServer.argoNamespace` above is set only to satisfy the CRD's required-field validation —
+`argoServer.argoNamespace` above is optional and set here only for a human reader's clarity —
 `CreateArgoCDAgentClusters` (agent mode's cluster-secret creation), like every other call site,
 resolves the effective namespace via `GetEffectiveArgoNamespace()`, which is always the
 `GitOpsCluster` CR's own `metadata.namespace` (`my-gitops` above), regardless of what you put in
@@ -288,7 +314,7 @@ kubectl get policy <gitopscluster CR name>-argocd-policy -n my-gitops -w
 
 Then hand-edit it (`kubectl edit policy <gitopscluster CR name>-argocd-policy -n my-gitops`) to append a
 `ConfigurationPolicy` object-template granting **both** RBAC bindings the agent setup needs — the
-app-controller's cluster-admin grant (CLAUDE.md step 8, needed once ApplicationSets start targeting
+app-controller's cluster-admin grant (AGENT.md "Agent Mode Setup Order" step 11, needed once ApplicationSets start targeting
 `local-cluster`) and the agent's cluster-reader grant (needed to avoid the `destinationBasedMapping`
 startup crash above) — with every ServiceAccount's namespace set to `my-gitops`, not
 `openshift-gitops`:
@@ -529,7 +555,7 @@ updated automatically"), the policy-propagator simply stops replicating the Poli
 drops out of the decision set; it never deletes what that Policy had already created there. There is
 currently no automated mechanism for "cluster removed from a Placement decision, but the
 `GitOpsCluster` itself still exists" — a narrower, separate gap from the already-documented
-"`GitOpsCluster` deletion is a no-op" limitation (see CLAUDE.md → "Known Limitations").
+"`GitOpsCluster` deletion is a no-op" limitation (see AGENT.md → "Known Limitations").
 
 **Do not clean this up by deleting the `ManagedClusterAddOn`.** Even if the orphaned instance's
 namespace is the only thing you want gone, `ManagedClusterAddOn` is the same per-cluster singleton
@@ -637,7 +663,7 @@ metadata:
 spec:
   argoServer:
     cluster: local-cluster
-    argoNamespace: my-gitops-1  # required by the CRD, but ignored
+    argoNamespace: my-gitops-1  # optional field, ignored by the controller
   placementRef:
     kind: Placement
     apiVersion: cluster.open-cluster-management.io/v1beta1
@@ -750,7 +776,7 @@ spec:
 **upgrading the controller to this version requires no action from you.** On its first reconcile
 under the new controller, the `GitOpsCluster` gets stamped with the annotation
 `apps.open-cluster-management.io/legacy-argo-namespace: "true"` (detected automatically, because it
-already had `status.conditions` from being reconciled before) — see CLAUDE.md → "Custom ArgoCD
+already had `status.conditions` from being reconciled before) — see AGENT.md → "Custom ArgoCD
 Namespace" for the mechanism. `GetEffectiveArgoNamespace` keeps resolving to `openshift-gitops` for
 this CR, forever, exactly as before the upgrade. The hub's ArgoCD instance, certs, and cluster
 secrets all keep living in `openshift-gitops`; nothing moves, nothing restarts, nothing gets
@@ -948,11 +974,10 @@ KUBECONFIG=<spoke-kubeconfig> oc delete clusterrolebinding acm-openshift-gitops-
   pre-upgrade controller version: those are permanently grandfathered to keep honoring this field —
   see "Demo 3: upgrading a pre-existing cross-namespace `GitOpsCluster`" above for the
   `legacy-argo-namespace` annotation that controls which behavior applies to a given CR.
-- **Omitting `spec.argoServer.argoNamespace` entirely.** Unlike the previous mistake, this one isn't
-  silent — the CRD still marks it `required`, so `kubectl apply`/`create` fails immediately with
-  `spec.argoServer.argoNamespace: Required value`. The field's value is functionally ignored for any
-  non-legacy CR, but it must still be present and non-empty; set it to the same value as the CR's own
-  `metadata.namespace` so it's unambiguous that it isn't doing anything.
+- **Setting `spec.argoServer.argoNamespace` to something other than the `GitOpsCluster` CR's own
+  `metadata.namespace`, expecting it to matter.** It won't fail — the field is optional and purely
+  informational for a non-legacy CR — but a stale/mismatched value sitting there can mislead whoever
+  reads the CR later. Omit it, or set it to the same value as `metadata.namespace`, for clarity.
 - **Creating the hub ArgoCD CR in a namespace different from where the `GitOpsCluster` CR lives.**
   The hub-side Policy/cert/cluster-secret machinery targets `GetEffectiveArgoNamespace`, i.e. the
   `GitOpsCluster` CR's own namespace — if that doesn't match where you actually installed ArgoCD on

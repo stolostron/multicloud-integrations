@@ -25,6 +25,7 @@ import (
 
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -456,6 +457,51 @@ func TestTemplateAndApplyChartLabelsAllResources(t *testing.T) {
 	g.Expect(cm.GetLabels()).To(gomega.HaveKeyWithValue(
 		"apps.open-cluster-management.io/gitopsaddon", "true",
 	), "ConfigMap must have gitopsaddon label")
+}
+
+func TestApplyArgoCDRBACAggregation(t *testing.T) {
+	g := gomega.NewWithT(t)
+
+	reconciler := &GitopsAddonReconciler{
+		Client: newChartTestClient(t),
+		Config: getTestEnv().Config,
+		AddonConfig: &utils.GitOpsAddonConfig{
+			OperatorImages: map[string]string{
+				utils.EnvGitOpsOperatorImage: "quay.io/test/operator:latest",
+			},
+		},
+	}
+
+	// This ClusterRole is what makes klusterlet-work-sa (bound cluster-wide to "admin" by the
+	// klusterlet operator) able to apply argoproj.io resources via ManifestWork on a non-OCP
+	// managed cluster: a custom ArgoCD CR/AppProject (argoCDCRManifestWork, see
+	// docs/custom-argocd-cr-manifestwork.md) and the Application objects the basic pull model
+	// propagates (propagation-controller/application). Applied directly by Go code, not the
+	// vendored chart (see applyArgoCDRBACAggregation), so a chart version bump can never drop it.
+	err := reconciler.applyArgoCDRBACAggregation()
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+
+	admin := &rbacv1.ClusterRole{}
+	err = reconciler.Get(context.TODO(), types.NamespacedName{
+		Name: "openshift-gitops-operator-argocd-aggregate-to-admin",
+	}, admin)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "aggregate-to-admin ClusterRole should exist")
+	g.Expect(admin.Labels).To(gomega.HaveKeyWithValue("rbac.authorization.k8s.io/aggregate-to-admin", "true"))
+	g.Expect(admin.Labels).To(gomega.HaveKeyWithValue("rbac.authorization.k8s.io/aggregate-to-edit", "true"))
+	g.Expect(admin.Labels).To(gomega.HaveKeyWithValue(GitOpsAddonLabelKey, GitOpsAddonLabelValue))
+	g.Expect(admin.Rules).To(gomega.HaveLen(1))
+	g.Expect(admin.Rules[0].APIGroups).To(gomega.ConsistOf("argoproj.io"))
+	g.Expect(admin.Rules[0].Resources).To(gomega.ConsistOf("argocds", "appprojects", "applications"))
+	g.Expect(admin.Rules[0].Verbs).To(gomega.ContainElements("get", "create", "update", "patch", "delete"))
+
+	view := &rbacv1.ClusterRole{}
+	err = reconciler.Get(context.TODO(), types.NamespacedName{
+		Name: "openshift-gitops-operator-argocd-aggregate-to-view",
+	}, view)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "aggregate-to-view ClusterRole should exist")
+	g.Expect(view.Labels).To(gomega.HaveKeyWithValue("rbac.authorization.k8s.io/aggregate-to-view", "true"))
+	g.Expect(view.Labels).To(gomega.HaveKeyWithValue(GitOpsAddonLabelKey, GitOpsAddonLabelValue))
+	g.Expect(view.Rules[0].Verbs).To(gomega.ConsistOf("get", "list", "watch"))
 }
 
 func TestCRDShapeMatches(t *testing.T) {

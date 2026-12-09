@@ -19,6 +19,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	runtime "k8s.io/apimachinery/pkg/runtime"
 )
 
 const (
@@ -85,6 +86,12 @@ const (
 	// GitOpsClusterArgoCDPolicyReady indicates whether the ArgoCD Policy was created successfully
 	// for managing the ArgoCD CR on managed clusters via the Policy framework.
 	GitOpsClusterArgoCDPolicyReady = "ArgoCDPolicyReady"
+
+	// GitOpsClusterArgoCDCRManifestWorkReady indicates whether the custom ArgoCD CR manifests
+	// (spec.gitopsAddon.argoCDCRManifestWork) were successfully delivered to managed clusters via
+	// ManifestWork. Only applies when argoCDCRManifestWork is set; otherwise the default
+	// Policy-based delivery (GitOpsClusterArgoCDPolicyReady) is used instead.
+	GitOpsClusterArgoCDCRManifestWorkReady = "ArgoCDCRManifestWorkReady"
 )
 
 // GitOpsCluster condition reasons
@@ -115,6 +122,7 @@ const (
 	ReasonAddonCreationFailed          = "AddonCreationFailed"
 	ReasonPolicyTemplateCreationFailed = "PolicyTemplateCreationFailed"
 	ReasonArgoCDPolicyCreationFailed   = "ArgoCDPolicyCreationFailed"
+	ReasonArgoCDCRManifestWorkFailed   = "ArgoCDCRManifestWorkFailed"
 )
 
 // +kubebuilder:object:root=true
@@ -154,8 +162,12 @@ type ArgoServerSpec struct {
 	// Not used and reserved for defining a managed cluster name.
 	Cluster string `json:"cluster,omitempty"`
 
-	// ArgoNamespace is the namespace in which the Argo CD server is installed.
-	ArgoNamespace string `json:"argoNamespace"`
+	// ArgoNamespace is reserved for future use and is not consulted by the controller: the
+	// effective Argo CD namespace is always the GitOpsCluster CR's own namespace. Only
+	// honored for GitOpsCluster CRs that were already reconciled before this behavior
+	// existed, to avoid silently relocating an already-working ArgoCD instance.
+	// +optional
+	ArgoNamespace string `json:"argoNamespace,omitempty"`
 }
 
 // GitOpsAddonSpec defines the configuration for the GitOps addon.
@@ -189,6 +201,21 @@ type GitOpsAddonSpec struct {
 	// Requires gitopsAddon.enabled to be true.
 	// +optional
 	OLMSubscription *OLMSubscriptionSpec `json:"olmSubscription,omitempty"`
+
+	// ArgoCDCRManifestWork allows providing a custom ArgoCD CR to deploy to managed clusters via ManifestWork.
+	// When set, the controller wraps these manifests in a ManifestWork and delivers them to each managed cluster
+	// selected by the placement. The manifests must contain at least one ArgoCD CR (apiVersion: argoproj.io/v1beta1, kind: ArgoCD).
+	// When nil, the controller switches to auto-generates the default policy containing a default argocd CR as the object template
+	// +optional
+	ArgoCDCRManifestWork *ArgoCDCRManifestWorkSpec `json:"argoCDCRManifestWork,omitempty"`
+}
+
+// ArgoCDCRManifestWorkSpec defines the ArgoCD CR manifests to deliver to managed clusters
+type ArgoCDCRManifestWorkSpec struct {
+	// Manifests is the list of raw Kubernetes manifests to deploy via ManifestWork.
+	// Must contain at least one ArgoCD CR (apiVersion: argoproj.io/v1beta1, kind: ArgoCD).
+	// +kubebuilder:validation:MinItems=1
+	Manifests []runtime.RawExtension `json:"manifests"`
 }
 
 // OLMSubscriptionSpec defines OLM Subscription configuration for managed clusters.

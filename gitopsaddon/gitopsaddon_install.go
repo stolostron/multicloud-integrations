@@ -26,9 +26,11 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog"
@@ -200,6 +202,11 @@ func (r *GitopsAddonReconciler) installViaEmbeddedManifests() error {
 	}
 	klog.Info("Successfully templated and applied openshift-gitops-operator")
 
+	if err := r.applyArgoCDRBACAggregation(); err != nil {
+		klog.Errorf("Failed to apply ArgoCD RBAC aggregation ClusterRoles: %v", err)
+		return err
+	}
+
 	if err := r.patchServiceAccountsWithImagePullSecrets(GitOpsOperatorNamespace); err != nil {
 		klog.Warningf("Failed to patch operator ServiceAccounts with imagePullSecrets: %v", err)
 	}
@@ -221,6 +228,85 @@ func (r *GitopsAddonReconciler) installViaEmbeddedManifests() error {
 	gitopsNsKey := types.NamespacedName{Name: argoNamespace}
 	if err := r.CreateUpdateNamespace(gitopsNsKey); err != nil {
 		return fmt.Errorf("failed to create/update %s namespace: %w", argoNamespace, err)
+	}
+
+	return nil
+}
+
+// applyArgoCDRBACAggregation creates the ClusterRoles that give the cluster's built-in
+// admin/edit/view ClusterRoles aggregated access to argoproj.io resources on a non-OCP managed
+// cluster.
+//
+// This is NOT part of the upstream OpenShift GitOps operator chart vendored under
+// charts/openshift-gitops-operator/ (see AGENT.md -> "Updating the Embedded Operator Chart") -
+// it's applied here, separately, specifically so that chart updates (which replace that directory
+// wholesale) can never silently drop it.
+//
+// On OCP, OLM installs this operator from its CSV, whose own ClusterRoles already carry
+// rbac.authorization.k8s.io/aggregate-to-{admin,edit,view} labels for every argoproj.io kind -
+// Kubernetes' ClusterRoleAggregationController merges those into the cluster's built-in
+// admin/edit/view ClusterRoles automatically. klusterlet-work-sa (the OCM work-agent's
+// ServiceAccount) is bound cluster-wide to "admin" by the klusterlet operator on every managed
+// cluster, OCP or not, so on OCP it inherits argoproj.io access for free.
+//
+// installViaEmbeddedManifests (the only caller) is non-OCP only, and the vendored chart's own
+// ClusterRole has no aggregation labels - it's bound only to the operator's own ServiceAccount.
+// Without the ClusterRoles this creates, "admin" on a non-OCP cluster has no knowledge of
+// argoproj.io at all, so klusterlet-work-sa can never apply any argoproj.io resource via
+// ManifestWork there: neither a custom ArgoCD CR/AppProject (spec.gitopsAddon.argoCDCRManifestWork,
+// see docs/custom-argocd-cr-manifestwork.md) nor the Application objects the basic pull model
+// propagates to the spoke (propagation-controller/application) - both failed with the identical
+// "<kind>.argoproj.io ... is forbidden: User ...klusterlet-work-sa cannot get resource ..." error
+// before this existed.
+func (r *GitopsAddonReconciler) applyArgoCDRBACAggregation() error {
+	argoProjAPIGroups := []string{"argoproj.io"}
+	argoProjResources := []string{"argocds", "appprojects", "applications"}
+
+	clusterRoles := []*rbacv1.ClusterRole{
+		{
+			TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "openshift-gitops-operator-argocd-aggregate-to-admin",
+				Labels: map[string]string{
+					"rbac.authorization.k8s.io/aggregate-to-admin": "true",
+					"rbac.authorization.k8s.io/aggregate-to-edit":  "true",
+				},
+			},
+			Rules: []rbacv1.PolicyRule{
+				{
+					APIGroups: argoProjAPIGroups,
+					Resources: argoProjResources,
+					Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
+				},
+			},
+		},
+		{
+			TypeMeta: metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRole"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "openshift-gitops-operator-argocd-aggregate-to-view",
+				Labels: map[string]string{
+					"rbac.authorization.k8s.io/aggregate-to-view": "true",
+				},
+			},
+			Rules: []rbacv1.PolicyRule{
+				{
+					APIGroups: argoProjAPIGroups,
+					Resources: argoProjResources,
+					Verbs:     []string{"get", "list", "watch"},
+				},
+			},
+		},
+	}
+
+	for _, cr := range clusterRoles {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cr)
+		if err != nil {
+			return fmt.Errorf("failed to convert ClusterRole %s to unstructured: %w", cr.Name, err)
+		}
+
+		if err := r.applyManifest(&unstructured.Unstructured{Object: obj}); err != nil {
+			return fmt.Errorf("failed to apply ClusterRole %s: %w", cr.Name, err)
+		}
 	}
 
 	return nil
