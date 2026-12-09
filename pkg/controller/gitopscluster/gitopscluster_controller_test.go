@@ -1805,6 +1805,260 @@ func TestReconcileGitOpsCluster_LegacyCRHonorsArgoNamespace(t *testing.T) {
 		"namespace verification must have succeeded against the legacy argoNamespace (openshift-gitops), where the ArgoCD server actually lives")
 }
 
+// TestReconcileGitOpsCluster_ClearsStaleArgoCDCRManifestWorkReadyOnPolicyFallback verifies that
+// once a GitOpsCluster switches from ManifestWork-based delivery back to the default Policy-based
+// delivery (argoCDCRManifestWork removed from spec), a stale ArgoCDCRManifestWorkReady=False left
+// over from a prior delivery failure gets cleared (NotRequired), instead of permanently keeping
+// GitOpsClusterReady=False even though Policy reconciliation now succeeds. Uses the
+// skip-argocd-policy annotation so CreateArgoCDPolicy's "success" path is exercised without needing
+// the governance-policy-framework Policy CRD registered in the test scheme.
+func TestReconcileGitOpsCluster_ClearsStaleArgoCDCRManifestWorkReadyOnPolicyFallback(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = clusterv1beta1.AddToScheme(scheme)
+	_ = addonv1alpha1.AddToScheme(scheme)
+	_ = workv1.AddToScheme(scheme)
+	_ = gitopsclusterV1beta1.AddToScheme(scheme)
+
+	gitOpsCluster := &gitopsclusterV1beta1.GitOpsCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-gitops",
+			Namespace: "openshift-gitops",
+			Annotations: map[string]string{
+				skipArgoCDPolicyAnnotation: "true",
+			},
+		},
+		Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
+			PlacementRef: &v1.ObjectReference{
+				Kind:       "Placement",
+				APIVersion: "cluster.open-cluster-management.io/v1beta1",
+				Name:       "test-placement",
+			},
+			GitOpsAddon: &gitopsclusterV1beta1.GitOpsAddonSpec{
+				Enabled: func(b bool) *bool { return &b }(true),
+				// argoCDCRManifestWork intentionally unset: this GitOpsCluster previously used it
+				// (see the pre-seeded status below), and has since switched back to Policy-based
+				// delivery.
+			},
+		},
+		Status: gitopsclusterV1beta1.GitOpsClusterStatus{
+			Conditions: []metav1.Condition{
+				{Type: gitopsclusterV1beta1.GitOpsClusterReady, Status: metav1.ConditionFalse,
+					Reason: gitopsclusterV1beta1.ReasonClusterRegistrationFailed,
+					Message: "One or more components have failed", LastTransitionTime: metav1.Now()},
+				// Stale: left behind by a ManifestWork delivery failure before argoCDCRManifestWork
+				// was removed from spec.
+				{Type: gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady, Status: metav1.ConditionFalse,
+					Reason: gitopsclusterV1beta1.ReasonArgoCDCRManifestWorkFailed,
+					Message: "stale failure from a prior reconcile", LastTransitionTime: metav1.Now()},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			gitOpsCluster,
+			&clusterv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-placement", Namespace: "openshift-gitops"},
+			},
+			createTestArgoCDServerService("openshift-gitops"),
+		).
+		WithStatusSubresource(&gitopsclusterV1beta1.GitOpsCluster{}).
+		Build()
+
+	reconciler := &ReconcileGitOpsCluster{Client: fakeClient}
+
+	gitOpsClusterFromClient := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, gitOpsClusterFromClient))
+
+	_, err := reconciler.reconcileGitOpsCluster(context.TODO(), *gitOpsClusterFromClient, map[types.NamespacedName]string{})
+	assert.NoError(t, err)
+
+	updated := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, updated))
+
+	manifestWorkCond := updated.GetCondition(gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady)
+	require.NotNil(t, manifestWorkCond)
+	assert.Equal(t, metav1.ConditionTrue, manifestWorkCond.Status,
+		"stale ArgoCDCRManifestWorkReady=False must be cleared once custom delivery is inactive")
+	assert.Equal(t, gitopsclusterV1beta1.ReasonNotRequired, manifestWorkCond.Reason)
+
+	policyCond := updated.GetCondition(gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady)
+	require.NotNil(t, policyCond)
+	assert.Equal(t, metav1.ConditionTrue, policyCond.Status)
+	assert.Equal(t, gitopsclusterV1beta1.ReasonSkipped, policyCond.Reason)
+
+	readyCond := updated.GetCondition(gitopsclusterV1beta1.GitOpsClusterReady)
+	require.NotNil(t, readyCond)
+	assert.NotEqual(t, metav1.ConditionFalse, readyCond.Status,
+		"GitOpsClusterReady must not stay False due to the now-cleared stale ArgoCDCRManifestWorkReady condition")
+}
+
+// TestReconcileGitOpsCluster_CleansUpArgoCDCRManifestWorksWhenAddonRemoved verifies that a stale
+// ArgoCD CR ManifestWork left behind by a previous, addon-enabled configuration gets cleaned up
+// even after spec.gitopsAddon is removed entirely from the GitOpsCluster - not just when it stays
+// enabled with argoCDCRManifestWork unset. Delivery itself (DeliverArgoCDCRManifestWork/
+// CreateArgoCDPolicy) stays behind the gitopsAddonEnabled gate; only this cleanup must run outside
+// it.
+func TestReconcileGitOpsCluster_CleansUpArgoCDCRManifestWorksWhenAddonRemoved(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = clusterv1beta1.AddToScheme(scheme)
+	_ = workv1.AddToScheme(scheme)
+	_ = gitopsclusterV1beta1.AddToScheme(scheme)
+
+	gitOpsCluster := &gitopsclusterV1beta1.GitOpsCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-gitops",
+			Namespace: "openshift-gitops",
+		},
+		Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
+			PlacementRef: &v1.ObjectReference{
+				Kind:       "Placement",
+				APIVersion: "cluster.open-cluster-management.io/v1beta1",
+				Name:       "test-placement",
+			},
+			// spec.gitopsAddon removed entirely, simulating a user who previously had it enabled
+			// with argoCDCRManifestWork set and has now dropped the whole object.
+			GitOpsAddon: nil,
+		},
+	}
+
+	mwName := getArgoCDCRManifestWorkName(gitOpsCluster.Namespace, gitOpsCluster.Name)
+	staleManifestWork := &workv1.ManifestWork{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      mwName,
+			Namespace: "cluster1",
+			Labels: map[string]string{
+				argoCDCRManifestWorkGitOpsClusterNamespaceLabel: gitOpsCluster.Namespace,
+				argoCDCRManifestWorkGitOpsClusterNameLabel:      gitOpsCluster.Name,
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			gitOpsCluster,
+			staleManifestWork,
+			&clusterv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-placement", Namespace: "openshift-gitops"},
+			},
+			createTestArgoCDServerService("openshift-gitops"),
+		).
+		WithStatusSubresource(&gitopsclusterV1beta1.GitOpsCluster{}).
+		Build()
+
+	reconciler := &ReconcileGitOpsCluster{Client: fakeClient}
+
+	gitOpsClusterFromClient := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, gitOpsClusterFromClient))
+
+	_, _ = reconciler.reconcileGitOpsCluster(context.TODO(), *gitOpsClusterFromClient, map[types.NamespacedName]string{})
+
+	err := fakeClient.Get(context.TODO(), types.NamespacedName{Name: mwName, Namespace: "cluster1"}, &workv1.ManifestWork{})
+	assert.Error(t, err, "stale ArgoCD CR ManifestWork must be cleaned up even though spec.gitopsAddon was removed")
+}
+
+// TestReconcileGitOpsCluster_DefersPolicyCreationUntilManifestWorkCleanupCompletes verifies that
+// when argoCDCRManifestWork is unset but a previously delivered ManifestWork can't yet be confirmed
+// deleted (its finalizer is still present, as a real one would be until the managed cluster's
+// work-agent clears it), the controller does NOT proceed to CreateArgoCDPolicy in the same
+// reconcile. Letting both delivery mechanisms be briefly active for the same managed cluster is
+// exactly the race this guards against.
+func TestReconcileGitOpsCluster_DefersPolicyCreationUntilManifestWorkCleanupCompletes(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = v1.AddToScheme(scheme)
+	_ = clusterv1beta1.AddToScheme(scheme)
+	_ = workv1.AddToScheme(scheme)
+	_ = gitopsclusterV1beta1.AddToScheme(scheme)
+
+	gitOpsCluster := &gitopsclusterV1beta1.GitOpsCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-gitops",
+			Namespace: "openshift-gitops",
+		},
+		Spec: gitopsclusterV1beta1.GitOpsClusterSpec{
+			PlacementRef: &v1.ObjectReference{
+				Kind:       "Placement",
+				APIVersion: "cluster.open-cluster-management.io/v1beta1",
+				Name:       "test-placement",
+			},
+			GitOpsAddon: &gitopsclusterV1beta1.GitOpsAddonSpec{
+				Enabled: func(b bool) *bool { return &b }(true),
+				// argoCDCRManifestWork unset: this GitOpsCluster is switching back to Policy-based
+				// delivery, but the ManifestWork below is still mid-termination.
+			},
+		},
+	}
+
+	mwName := getArgoCDCRManifestWorkName(gitOpsCluster.Namespace, gitOpsCluster.Name)
+	terminatingManifestWork := &workv1.ManifestWork{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       mwName,
+			Namespace:  "cluster1",
+			Finalizers: []string{"cluster.open-cluster-management.io/manifest-work-cleanup"},
+			Labels: map[string]string{
+				argoCDCRManifestWorkGitOpsClusterNamespaceLabel: gitOpsCluster.Namespace,
+				argoCDCRManifestWorkGitOpsClusterNameLabel:      gitOpsCluster.Name,
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(
+			gitOpsCluster,
+			terminatingManifestWork,
+			&clusterv1beta1.Placement{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-placement", Namespace: "openshift-gitops"},
+			},
+			createTestArgoCDServerService("openshift-gitops"),
+		).
+		WithStatusSubresource(&gitopsclusterV1beta1.GitOpsCluster{}).
+		Build()
+
+	reconciler := &ReconcileGitOpsCluster{Client: fakeClient}
+
+	gitOpsClusterFromClient := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, gitOpsClusterFromClient))
+
+	_, err := reconciler.reconcileGitOpsCluster(context.TODO(), *gitOpsClusterFromClient, map[types.NamespacedName]string{})
+	require.Error(t, err, "reconcile must report the pending cleanup so it gets requeued and retried")
+	assert.Contains(t, err.Error(), "still exists")
+
+	updated := &gitopsclusterV1beta1.GitOpsCluster{}
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{
+		Name: gitOpsCluster.Name, Namespace: gitOpsCluster.Namespace,
+	}, updated))
+
+	manifestWorkCond := updated.GetCondition(gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady)
+	require.NotNil(t, manifestWorkCond)
+	assert.Equal(t, metav1.ConditionFalse, manifestWorkCond.Status)
+	assert.Equal(t, gitopsclusterV1beta1.ReasonArgoCDCRManifestWorkFailed, manifestWorkCond.Reason)
+
+	// CreateArgoCDPolicy must never have run: ArgoCDPolicyReady must still be at its initial
+	// "Reconciling" value, not flipped True/False by either of CreateArgoCDPolicy's outcomes.
+	policyCond := updated.GetCondition(gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady)
+	require.NotNil(t, policyCond)
+	assert.Equal(t, metav1.ConditionUnknown, policyCond.Status,
+		"ArgoCD Policy must not be created while the previous ManifestWork is still terminating")
+	assert.Equal(t, gitopsclusterV1beta1.ReasonReconciling, policyCond.Reason)
+
+	// The terminating ManifestWork itself must still be present - cleanup must not have been
+	// bypassed or forced.
+	require.NoError(t, fakeClient.Get(context.TODO(), types.NamespacedName{Name: mwName, Namespace: "cluster1"}, &workv1.ManifestWork{}))
+}
+
 // Helper functions for controller tests
 
 func createTestArgoCDRedisSecret(namespace string) *v1.Secret {

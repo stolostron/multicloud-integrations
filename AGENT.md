@@ -792,12 +792,26 @@ GitOpsCluster deletion is a no-op (no finalizer). You must delete resources in t
 1. Delete ApplicationSet (removes ArgoCD apps)
 2. Delete GitOpsCluster (stops controller from re-creating MCAs)
 3. Delete Policy + PlacementBinding (stops ArgoCD CR enforcement on spokes)
-4. Delete MCAs for each managed cluster (triggers pre-delete cleanup Job)
-5. Wait for MCAs to fully delete (2-5 minutes)
-6. Delete Placement and remaining resources
-7. Optionally delete orphaned ADCs and PlacementDecisions
+4. If `spec.gitopsAddon.argoCDCRManifestWork` was used (see
+   `docs/custom-argocd-cr-manifestwork.md`), delete the custom ArgoCD CR `ManifestWork`s it created.
+   Step 2 only stops the controller from re-creating them — it does NOT delete them itself: they
+   carry no owner reference (so garbage collection never touches them) and
+   `CleanupArgoCDCRManifestWorks` only runs during a live reconcile, which a deleted GitOpsCluster no
+   longer gets. Left behind, one of these per managed cluster keeps re-applying the custom ArgoCD CR
+   forever, even after every other resource below is gone. Select them by the labels
+   `DeliverArgoCDCRManifestWork` writes, across all managed-cluster namespaces:
+   ```bash
+   kubectl delete manifestwork -A \
+     -l apps.open-cluster-management.io/gitopscluster-namespace=<gitopscluster-namespace>,apps.open-cluster-management.io/gitopscluster-name=<gitopscluster-name>
+   ```
+5. Delete MCAs for each managed cluster (triggers pre-delete cleanup Job)
+6. Wait for MCAs to fully delete (2-5 minutes)
+7. Delete Placement and remaining resources
+8. Optionally delete orphaned ADCs and PlacementDecisions
 
-**Key constraints**: GitOpsCluster BEFORE MCAs. Policy BEFORE MCAs. ADC/AddOnTemplate must still exist when MCAs are deleted.
+**Key constraints**: GitOpsCluster BEFORE MCAs. Policy BEFORE MCAs. Custom ArgoCD CR ManifestWorks
+(if used) BEFORE MCAs — they have no finalizer or owner reference, so nothing else ever removes
+them. ADC/AddOnTemplate must still exist when MCAs are deleted.
 
 **Confirm an Application is actually gone (not just `--wait=false` "issued") before deleting the
 GitOpsCluster/agent/cluster-secret underneath it — for an agent-routed (post-migration) app,
@@ -1146,7 +1160,7 @@ longer exists in the same shape — treat this path as unverified.
 ### Key Annotations on GitOpsCluster
 
 - `skip-agent-version-heal: "true"` — Disables writing the hub principal image into each cluster's AddOnDeploymentConfig `ARGOCD_AGENT_IMAGE`, and omits that variable from the managed ADC set entirely, so a user-set Policy `spec.argoCDAgent.agent.image` or a manually-set ADC value is not overwritten. Does **not** touch the ArgoCD Policy (the controller never writes or clears Policy agent.image).
-- `skip-argocd-policy: "true"` — Prevents Policy recreation. Independent of agent-image heal (heal writes ADC, not Policy).
+- `skip-argocd-policy: "true"` — Prevents Policy recreation. Independent of agent-image heal (heal writes ADC, not Policy). Also a hard precondition for `argoCDCRManifestWork`: `DeliverArgoCDCRManifestWork` refuses to deliver anything unless this is set to `"true"` on the GitOpsCluster (see "Custom ArgoCD CR Delivery via ManifestWork" below) — it must be removed again (not just the spec field) when switching back to Policy-based delivery, or `CreateArgoCDPolicy` keeps skipping Policy creation.
 - `skip-hub-ca-propagation: "true"` — Skips Hub CA via ManifestWork
 
 ### Key Annotations on ManagedClusterImageRegistry
@@ -1180,6 +1194,84 @@ Creating agent mode after non-agent creates duplicate cluster names. `CreateArgo
 
 ### OLM Subscription Details
 Always in `openshift-gitops-operator` ns. OperatorGroup must be AllNamespaces (not OwnNamespace). `patchArgoCDCRDConversionWebhookIfNotReady` patches CRD conversion to `None` before subscription. `recoverFromFailedWebhookInstallPlan` handles failed InstallPlans from webhook timeout.
+
+### Custom ArgoCD CR Delivery via ManifestWork (`spec.gitopsAddon.argoCDCRManifestWork`)
+A step-by-step guide with sample YAML, verification commands, and troubleshooting lives in
+`docs/custom-argocd-cr-manifestwork.md`.
+
+An alternative to the default Policy-based ArgoCD CR delivery (`CreateArgoCDPolicy` /
+`generateArgoCDPolicyYaml` in `argocd_policy.go`). When `argoCDCRManifestWork` is set, the
+controller (`argocd_cr_manifestwork.go`) wraps the user-provided raw manifests as-is in a
+`ManifestWork` named `argocd-cr-<gitOpsClusterNamespace>-<gitOpsClusterName>` and creates/updates
+one per managed cluster (namespace = cluster name), skipping `local-cluster` the same way every
+other addon-install path does (see `IsLocalCluster`). `ValidateArgoCDCRManifestWork` requires at
+least one manifest and at least one `apiVersion: argoproj.io/v1beta1, kind: ArgoCD` object among
+them (extra manifests, e.g. a `Namespace`, are allowed and delivered unmodified) — this is called
+from `ValidateGitOpsAddonSpec` at the very start of reconcile, same as `ArgoCDAgentSpec.Mode`
+validation. When `argoCDCRManifestWork` is nil (the default), nothing here runs; the existing
+Policy path is unchanged and still auto-generates the default ArgoCD CR.
+
+**Mutually exclusive with the Policy, never both.** The reconcile loop in
+`gitopscluster_controller.go` branches once on `instance.Spec.GitOpsAddon.ArgoCDCRManifestWork !=
+nil`: the ManifestWork path sets `GitOpsClusterArgoCDPolicyReady` to `True`/`NotRequired` (Policy
+is simply not invoked, not deleted — same "Policy is user-owned, must be deleted manually"
+precedent as `skip-argocd-policy`) and reports results on the new
+`GitOpsClusterArgoCDCRManifestWorkReady` condition instead; the nil/default path calls
+`CleanupArgoCDCRManifestWorks(instance, nil)` first (deletes every ArgoCD CR ManifestWork this
+GitOpsCluster previously created, across all managed clusters) before creating/reconciling the
+Policy as before. This guarantees a toggle in either direction never leaves two conflicting ArgoCD
+CR sources active for the same GitOpsCluster. Unlike the Policy, no field-level reconciliation of
+agent connection settings (DBM, TLS, etc.) happens on the ManifestWork path — the user's manifests
+are delivered verbatim, including if they omit agent configuration entirely.
+
+**Per-cluster drift cleanup.** `DeliverArgoCDCRManifestWork` also removes the ManifestWork from any
+managed cluster that previously received the custom CR but has since been dropped from the
+Placement, using the `apps.open-cluster-management.io/gitopscluster-namespace`/`-name` labels
+stamped on every ManifestWork it creates (a label-based list, not the deterministic name, since the
+name alone doesn't reveal which clusters currently hold a copy). No `manifestConfigs`/feedback
+rules are set on this ManifestWork (unlike the propagation-controller's Application ManifestWork) —
+status feedback for the delivered ArgoCD CR is not wired up by this feature.
+
+**Requires `skip-argocd-policy: "true"` on the GitOpsCluster.** Before anything else,
+`DeliverArgoCDCRManifestWork` checks `instance.GetAnnotations()[skipArgoCDPolicyAnnotation] ==
+"true"` and returns an error, delivering nothing, if it isn't set. This is the same annotation
+`CreateArgoCDPolicy` already honors to skip Policy (re)creation (see "Key Annotations on
+GitOpsCluster" above) — requiring it here makes the opt-out of Policy-based delivery an explicit,
+visible acknowledgment on the GitOpsCluster object itself, rather than implicit from which spec
+field happens to be set. It must be cleared again (not just `argoCDCRManifestWork`) when switching
+back to Policy-based delivery, or `CreateArgoCDPolicy` keeps returning `ErrArgoCDPolicySkipped`
+instead of recreating the Policy.
+
+**Refuses to enable while a Policy still exists for the same GitOpsCluster.** After the annotation
+check, `DeliverArgoCDCRManifestWork` calls `argoCDPolicyExists` (a dynamic-client `Get` on
+`policy.open-cluster-management.io/v1 Policy` named `<gitOpsCluster.Name>-argocd-policy` in the
+GitOpsCluster's own namespace — the exact object `CreateArgoCDPolicy` manages) and returns an
+error, delivering nothing, if it's still present. The user must delete that Policy manually first
+(same "Policy is user-owned, no automatic cleanup" precedent used throughout this doc) before
+`argoCDCRManifestWork` can take effect — this prevents a window where both the Policy's
+object-template and the new ManifestWork simultaneously enforce an ArgoCD CR on the same managed
+clusters. Like `isPolicyCRDAvailable`, this check assumes "no Policy" (not an error) when the
+dynamic client isn't available (e.g. unit tests) rather than failing closed.
+
+**Auto-injects agent server endpoint, deliberately NOT agent image.**
+`injectAgentServerEndpoint` fills in `spec.argoCDAgent.agent.client.principalServerAddress`/
+`principalServerPort` from the GitOpsCluster's own `ArgoCDAgent.ServerAddress`/`ServerPort` (same
+values `generateArgoCDSpec` uses for the Policy path) whenever a manifest's ArgoCD CR already has
+a `spec.argoCDAgent.agent` map but leaves those fields absent/empty — user-provided values are
+always preserved, and a manifest with no `argoCDAgent.agent` path at all (a plain, non-agent CR)
+is left completely untouched, since the custom-manifest path accepts both. This only runs when
+`ArgoCDAgent.Enabled` is true on the GitOpsCluster; otherwise `serverAddress`/`serverPort` are
+empty and injection is skipped entirely. Unlike upstream's equivalent (`argocd-pull-integration`),
+this does **not** also inject `spec.argoCDAgent.agent.image`: that image is already resolved
+independently of how the ArgoCD CR was created — `ARGOCD_AGENT_IMAGE` is wired as an env var onto
+the `gitops-addon` agent Deployment (and from there the GitOps operator's own Deployment) via
+`AddOnDeploymentConfig`/`AddOnTemplate` (see "Agent Version Drift Heal"), and the operator falls
+back to that per-cluster-mirrored value whenever `spec.argoCDAgent.agent.image` is unset in
+whatever ArgoCD CR it finds in its namespace — identically whether a Policy or a ManifestWork
+created that CR. Baking a single discovered image into this shared manifest template (which,
+unlike the Policy, is still one shared spec fanned out to a separate ManifestWork per cluster)
+would reintroduce exactly the single-value-can't-be-per-cluster-mirrored problem this codebase
+already moved away from for the Policy path — see the next section.
 
 ### Addon RBAC
 `gitops-addon` ClusterRole (fine-grained, not cluster-admin). Defined in both `addonTemplates.yaml` (static) and `addon_template_management.go` (dynamic). Separate `gitops-addon-cleanup` ClusterRole annotated `addon-pre-delete` for cleanup Job RBAC. Includes `escalate`/`bind` for operator leader-election Role.
@@ -1332,7 +1424,13 @@ The chart under `gitopsaddon/charts/openshift-gitops-operator/` is the single so
 for the non-OCP install path: CRDs (`crds/`), RBAC (`templates/rbac.yaml`), the operator
 Deployment (`templates/deployment.yaml`), and every image (`values.yaml`: `image.manager` plus
 `operatorImageEnv`). Nothing in the chart is hand-edited — Go-side differences are values passed
-at render time (see "Intentional render-time values" below), never chart edits.
+at render time (see "Intentional render-time values" below), never chart edits. The chart must stay
+exactly as published, since the update procedure below replaces the directory wholesale and
+requires an empty diff against the upstream release — any repo-owned addition living inside it
+would get silently deleted on the next bump. Repo-owned RBAC the vendored chart doesn't provide
+(the `argoproj.io` admin/edit/view aggregation `ClusterRole`s — see `applyArgoCDRBACAggregation` in
+`gitopsaddon/gitopsaddon_install.go`) is therefore applied by Go code directly, separately from
+`templateAndApplyChart`, not as a template inside this directory.
 
 Current version: chart `1.22.3`, operator `gitops-rhel9@sha256:31114e72…`, ArgoCD `v3.5.6`.
 

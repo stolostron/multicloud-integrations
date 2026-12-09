@@ -67,7 +67,7 @@ type ReconcileGitOpsCluster struct {
 // subsequent reconcile indistinguishable from a CR that was already reconciled before. "true"
 // means this CR already had status.conditions set at that point, i.e. it was already reconciled
 // by a version of the controller that honored spec.argoServer.argoNamespace as a real namespace
-// override (see CLAUDE.md -> "Custom ArgoCD Namespace") -- GetEffectiveArgoNamespace keeps
+// override (see AGENT.md -> "Custom ArgoCD Namespace") -- GetEffectiveArgoNamespace keeps
 // honoring that field for it, forever, exactly as before, so existing hub-side multi-tenancy
 // setups are unaffected by the upgrade. "false" means this CR had no conditions yet (a genuinely
 // new CR, never reconciled before this controller version), so it always uses its own namespace --
@@ -527,6 +527,10 @@ func (r *ReconcileGitOpsCluster) initializeConditions(instance *gitopsclusterV1b
 		r.initializeCondition(instance, gitopsclusterV1beta1.GitOpsClusterAddOnDeploymentConfigsReady)
 		r.initializeCondition(instance, gitopsclusterV1beta1.GitOpsClusterManagedClusterAddOnsReady)
 		r.initializeCondition(instance, gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady)
+
+		if instance.Spec.GitOpsAddon.ArgoCDCRManifestWork != nil {
+			r.initializeCondition(instance, gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady)
+		}
 	}
 
 	// Initialize OLM subscription condition
@@ -1165,48 +1169,45 @@ func (r *ReconcileGitOpsCluster) reconcileGitOpsCluster(
 			return 3, errors.New(msg)
 		}
 
-		// Create ArgoCD Policy to manage ArgoCD CR on managed clusters via Policy framework
-		err = r.CreateArgoCDPolicy(instance)
-		if err != nil {
-			if errors.Is(err, ErrArgoCDPolicySkipped) {
-				klog.Infof("ArgoCD Policy creation skipped for GitOpsCluster %s/%s (skip-argocd-policy annotation)", instance.Namespace, instance.Name)
-				r.updateGitOpsClusterConditions(instance, "", "",
+		// Deliver the ArgoCD CR to managed clusters: either via a user-provided ManifestWork
+		// (spec.gitopsAddon.argoCDCRManifestWork) or, by default, via the auto-generated Policy.
+		// Exactly one of the two is ever active for a given GitOpsCluster.
+		if instance.Spec.GitOpsAddon.ArgoCDCRManifestWork != nil {
+			err = r.DeliverArgoCDCRManifestWork(instance, managedClusters)
+			if err != nil {
+				klog.Errorf("failed to deliver ArgoCD CR ManifestWork for GitOpsCluster %s/%s: %v", instance.Namespace, instance.Name, err)
+				r.updateGitOpsClusterConditions(instance, "failed",
+					fmt.Sprintf("Failed to deliver ArgoCD CR ManifestWork: %v", err),
 					map[string]ConditionUpdate{
+						gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady: {
+							Status:  metav1.ConditionFalse,
+							Reason:  gitopsclusterV1beta1.ReasonArgoCDCRManifestWorkFailed,
+							Message: fmt.Sprintf("Failed to deliver the custom ArgoCD CR ManifestWork to one or more managed clusters: %v", err),
+						},
 						gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady: {
 							Status:  metav1.ConditionTrue,
-							Reason:  gitopsclusterV1beta1.ReasonSkipped,
-							Message: "ArgoCD Policy creation skipped (skip-argocd-policy annotation set)",
+							Reason:  gitopsclusterV1beta1.ReasonNotRequired,
+							Message: "ArgoCD Policy not used (argoCDCRManifestWork is set - using ManifestWork-based delivery instead)",
 						},
 					})
 				err2 := r.Client.Status().Update(context.TODO(), instance)
 				if err2 != nil {
-					klog.Warningf("failed to update GitOpsCluster %s status after ArgoCD Policy skipped: %s", instance.Namespace+"/"+instance.Name, err2)
-				}
-			} else {
-				klog.Errorf("failed to create ArgoCD Policy for GitOpsCluster %s/%s: %v", instance.Namespace, instance.Name, err)
-				r.updateGitOpsClusterConditions(instance, "failed",
-					fmt.Sprintf("Failed to create ArgoCD Policy: %v", err),
-					map[string]ConditionUpdate{
-						gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady: {
-							Status:  metav1.ConditionFalse,
-							Reason:  gitopsclusterV1beta1.ReasonArgoCDPolicyCreationFailed,
-							Message: fmt.Sprintf("Failed to create the ArgoCD Policy for managing ArgoCD CR on managed clusters: %v", err),
-						},
-					})
-				err2 := r.Client.Status().Update(context.TODO(), instance)
-				if err2 != nil {
-					klog.Errorf("failed to update GitOpsCluster %s status after ArgoCD Policy failure: %s", instance.Namespace+"/"+instance.Name, err2)
+					klog.Errorf("failed to update GitOpsCluster %s status after ArgoCD CR ManifestWork failure: %s", instance.Namespace+"/"+instance.Name, err2)
 					return 3, err2
 				}
 				return 3, err
 			}
-		} else {
 			r.updateGitOpsClusterConditions(instance, "", "",
 				map[string]ConditionUpdate{
-					gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady: {
+					gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady: {
 						Status:  metav1.ConditionTrue,
 						Reason:  gitopsclusterV1beta1.ReasonSuccess,
-						Message: "ArgoCD Policy created/updated successfully",
+						Message: "Custom ArgoCD CR delivered to managed clusters via ManifestWork",
+					},
+					gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady: {
+						Status:  metav1.ConditionTrue,
+						Reason:  gitopsclusterV1beta1.ReasonNotRequired,
+						Message: "ArgoCD Policy not used (argoCDCRManifestWork is set - using ManifestWork-based delivery instead)",
 					},
 				})
 			err2 := r.Client.Status().Update(context.TODO(), instance)
@@ -1215,7 +1216,104 @@ func (r *ReconcileGitOpsCluster) reconcileGitOpsCluster(
 					klog.Infof("GitOpsCluster %s was deleted during reconcile, aborting", instance.Namespace+"/"+instance.Name)
 					return 0, nil
 				}
-				klog.Warningf("failed to update GitOpsCluster %s status after ArgoCD Policy success: %s", instance.Namespace+"/"+instance.Name, err2)
+				klog.Warningf("failed to update GitOpsCluster %s status after ArgoCD CR ManifestWork success: %s", instance.Namespace+"/"+instance.Name, err2)
+			}
+		} else {
+			// argoCDCRManifestWork is not set: fall back to the default Policy-based delivery, and
+			// clean up any custom-CR ManifestWork left over from a previous configuration that did
+			// set it, so the two delivery mechanisms never coexist for the same GitOpsCluster.
+			// CleanupArgoCDCRManifestWorks confirms every such ManifestWork is actually gone (not
+			// just deletion-requested - the OCM work-agent must first undo it on the managed
+			// cluster and clear its finalizer), so stop here rather than falling through to
+			// CreateArgoCDPolicy while a stale ManifestWork might still be dispatching a
+			// conflicting ArgoCD CR: that would violate the "exactly one delivery mechanism active"
+			// invariant for however long the stale ManifestWork takes to finish terminating.
+			if cleanupErr := r.CleanupArgoCDCRManifestWorks(instance, nil); cleanupErr != nil {
+				klog.Errorf("ArgoCD CR ManifestWork cleanup not yet complete for GitOpsCluster %s/%s, deferring ArgoCD Policy creation: %v",
+					instance.Namespace, instance.Name, cleanupErr)
+				r.updateGitOpsClusterConditions(instance, "failed",
+					fmt.Sprintf("Waiting for ArgoCD CR ManifestWork cleanup before enabling Policy-based delivery: %v", cleanupErr),
+					map[string]ConditionUpdate{
+						gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady: {
+							Status:  metav1.ConditionFalse,
+							Reason:  gitopsclusterV1beta1.ReasonArgoCDCRManifestWorkFailed,
+							Message: fmt.Sprintf("Waiting for the previous ArgoCD CR ManifestWork to finish terminating before switching to Policy-based delivery: %v", cleanupErr),
+						},
+					})
+				err2 := r.Client.Status().Update(context.TODO(), instance)
+				if err2 != nil {
+					klog.Errorf("failed to update GitOpsCluster %s status after ArgoCD CR ManifestWork cleanup failure: %s", instance.Namespace+"/"+instance.Name, err2)
+					return 3, err2
+				}
+				return 3, cleanupErr
+			}
+
+			err = r.CreateArgoCDPolicy(instance)
+			if err != nil {
+				if errors.Is(err, ErrArgoCDPolicySkipped) {
+					klog.Infof("ArgoCD Policy creation skipped for GitOpsCluster %s/%s (skip-argocd-policy annotation)", instance.Namespace, instance.Name)
+					r.updateGitOpsClusterConditions(instance, "", "",
+						map[string]ConditionUpdate{
+							gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady: {
+								Status:  metav1.ConditionTrue,
+								Reason:  gitopsclusterV1beta1.ReasonSkipped,
+								Message: "ArgoCD Policy creation skipped (skip-argocd-policy annotation set)",
+							},
+							gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady: {
+								Status:  metav1.ConditionTrue,
+								Reason:  gitopsclusterV1beta1.ReasonNotRequired,
+								Message: "ArgoCD CR ManifestWork not used (argoCDCRManifestWork is not set - using Policy-based delivery instead)",
+							},
+						})
+					err2 := r.Client.Status().Update(context.TODO(), instance)
+					if err2 != nil {
+						klog.Warningf("failed to update GitOpsCluster %s status after ArgoCD Policy skipped: %s", instance.Namespace+"/"+instance.Name, err2)
+					}
+				} else {
+					klog.Errorf("failed to create ArgoCD Policy for GitOpsCluster %s/%s: %v", instance.Namespace, instance.Name, err)
+					r.updateGitOpsClusterConditions(instance, "failed",
+						fmt.Sprintf("Failed to create ArgoCD Policy: %v", err),
+						map[string]ConditionUpdate{
+							gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady: {
+								Status:  metav1.ConditionFalse,
+								Reason:  gitopsclusterV1beta1.ReasonArgoCDPolicyCreationFailed,
+								Message: fmt.Sprintf("Failed to create the ArgoCD Policy for managing ArgoCD CR on managed clusters: %v", err),
+							},
+							gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady: {
+								Status:  metav1.ConditionTrue,
+								Reason:  gitopsclusterV1beta1.ReasonNotRequired,
+								Message: "ArgoCD CR ManifestWork not used (argoCDCRManifestWork is not set - using Policy-based delivery instead)",
+							},
+						})
+					err2 := r.Client.Status().Update(context.TODO(), instance)
+					if err2 != nil {
+						klog.Errorf("failed to update GitOpsCluster %s status after ArgoCD Policy failure: %s", instance.Namespace+"/"+instance.Name, err2)
+						return 3, err2
+					}
+					return 3, err
+				}
+			} else {
+				r.updateGitOpsClusterConditions(instance, "", "",
+					map[string]ConditionUpdate{
+						gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady: {
+							Status:  metav1.ConditionTrue,
+							Reason:  gitopsclusterV1beta1.ReasonSuccess,
+							Message: "ArgoCD Policy created/updated successfully",
+						},
+						gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady: {
+							Status:  metav1.ConditionTrue,
+							Reason:  gitopsclusterV1beta1.ReasonNotRequired,
+							Message: "ArgoCD CR ManifestWork not used (argoCDCRManifestWork is not set - using Policy-based delivery instead)",
+						},
+					})
+				err2 := r.Client.Status().Update(context.TODO(), instance)
+				if err2 != nil {
+					if isObjectGoneError(err2) {
+						klog.Infof("GitOpsCluster %s was deleted during reconcile, aborting", instance.Namespace+"/"+instance.Name)
+						return 0, nil
+					}
+					klog.Warningf("failed to update GitOpsCluster %s status after ArgoCD Policy success: %s", instance.Namespace+"/"+instance.Name, err2)
+				}
 			}
 		}
 
@@ -1360,6 +1458,19 @@ func (r *ReconcileGitOpsCluster) reconcileGitOpsCluster(
 		// If there were failures, return error to requeue
 		if len(configFailures) > 0 || len(addonFailures) > 0 {
 			return 3, fmt.Errorf("failed to create addons for some clusters - configs: %v, addons: %v", configFailures, addonFailures)
+		}
+	} else {
+		// GitOps addon disabled, or spec.gitopsAddon removed entirely: delivery itself
+		// (DeliverArgoCDCRManifestWork/CreateArgoCDPolicy, gated above on gitopsAddonEnabled) stops,
+		// but any ArgoCD CR ManifestWork a previous, addon-enabled configuration left behind does
+		// not disappear on its own - it has no owner reference and nothing else reconciles it once
+		// this whole block is skipped. Clean it up here so disabling (or removing) the addon
+		// doesn't leave it dispatching a custom ArgoCD CR to managed clusters forever. Best-effort:
+		// logged rather than retried immediately, since nothing else in this reconcile depends on
+		// it finishing and the next periodic pass will retry.
+		if cleanupErr := r.CleanupArgoCDCRManifestWorks(instance, nil); cleanupErr != nil {
+			klog.Warningf("failed to clean up ArgoCD CR ManifestWorks for GitOpsCluster %s/%s after GitOps addon disablement: %v",
+				instance.Namespace, instance.Name, cleanupErr)
 		}
 	}
 
@@ -1623,6 +1734,11 @@ func (r *ReconcileGitOpsCluster) reconcileGitOpsCluster(
 				Reason:  gitopsclusterV1beta1.ReasonNotRequired,
 				Message: "OLM subscription not required (addon disabled)",
 			}
+			conditionUpdates[gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady] = ConditionUpdate{
+				Status:  metav1.ConditionTrue,
+				Reason:  gitopsclusterV1beta1.ReasonNotRequired,
+				Message: "ArgoCD CR ManifestWork not required (addon disabled)",
+			}
 		}
 	}
 
@@ -1671,6 +1787,11 @@ func (r *ReconcileGitOpsCluster) ValidateGitOpsAddonSpec(gitOpsAddon *gitopsclus
 	// Validate nested ArgoCDAgent spec
 	if err := r.ValidateArgoCDAgentSpec(gitOpsAddon.ArgoCDAgent); err != nil {
 		return fmt.Errorf("ArgoCDAgent validation failed: %w", err)
+	}
+
+	// Validate custom ArgoCD CR manifests, if provided
+	if err := ValidateArgoCDCRManifestWork(gitOpsAddon.ArgoCDCRManifestWork); err != nil {
+		return fmt.Errorf("ArgoCDCRManifestWork validation failed: %w", err)
 	}
 
 	return nil
@@ -1802,6 +1923,10 @@ func (r *ReconcileGitOpsCluster) updateReadyCondition(instance *gitopsclusterV1b
 			gitopsclusterV1beta1.GitOpsClusterManagedClusterAddOnsReady,
 			gitopsclusterV1beta1.GitOpsClusterArgoCDPolicyReady,
 		)
+
+		if instance.Spec.GitOpsAddon.ArgoCDCRManifestWork != nil {
+			criticalConditions = append(criticalConditions, gitopsclusterV1beta1.GitOpsClusterArgoCDCRManifestWorkReady)
+		}
 	}
 
 	// Add OLM subscription condition if enabled
